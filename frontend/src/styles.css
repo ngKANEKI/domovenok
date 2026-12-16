@@ -1,0 +1,54 @@
+:root{
+  --bg:#f4f1ea; --card:#ffffff; --ink:#2b2b26; --muted:#8a8577;
+  --accent:#e07a3f; --green:#4a7c59; --red:#c0392b; --line:#e6e1d5; --radius:16px;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:"Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--ink);min-height:100vh}
+#root{max-width:1080px;margin:0 auto;padding:20px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:18px}
+h1{font-size:24px}
+.tabs{display:flex;gap:6px;flex-wrap:wrap}
+.tab{border:1px solid var(--line);background:var(--card);padding:8px 14px;border-radius:999px;cursor:pointer;font-size:13.5px;font-weight:600;color:var(--muted)}
+.tab.active{background:var(--ink);color:#fff;border-color:var(--ink)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:18px 20px;margin-bottom:16px;box-shadow:0 2px 8px rgba(43,43,38,.04)}
+.card h2{font-size:16.5px;margin-bottom:12px}
+.hero{background:linear-gradient(135deg,#fdf6ec,#fbe9d7);border:2px solid #f0d9bd}
+.muted{color:var(--muted);font-size:13px;line-height:1.5}
+.notice{background:#eef6ee;border:1px solid #d3e6d3;border-radius:12px;padding:9px 13px;font-size:13px;color:#3c6e4f;margin-bottom:12px}
+.row{display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--line);border-radius:12px;margin-bottom:8px;background:#fff;flex-wrap:wrap}
+.row.done{background:#f2f8f2;border-color:#cfe6cf}
+.who{font-weight:800;min-width:90px}
+.task{flex:1;font-size:14px;min-width:140px}
+.badge{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:700;background:#f2efe6;border:1px solid var(--line);margin:2px 4px 2px 0}
+.badge.pts{background:#fdf3e2;border-color:#f0d9b0}
+.badge.ok{background:#eef6ee;border-color:#cfe6cf;color:var(--green)}
+.badge.bad{background:#fdeceb;border-color:#f5c6c2;color:var(--red)}
+button{font-family:inherit}
+.btn{border:none;background:var(--accent);color:#fff;border-radius:10px;padding:9px 16px;font-size:13.5px;font-weight:700;cursor:pointer}
+.btn:hover{filter:brightness(1.05)}
+.btn.ghost{background:#fff;border:1px solid var(--line);color:var(--muted);font-weight:600}
+.btn.green{background:var(--green)}
+.btn.small{padding:6px 12px;font-size:12.5px}
+input,select{border:1px solid var(--line);border-radius:10px;padding:8px 12px;font-size:14px;font-family:inherit;background:#fff}
+input[type=number]{width:72px}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+th,td{text-align:left;padding:8px 9px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+tr.today td{background:#fdf3e4}
+.chip{border:1px solid var(--line);border-radius:999px;padding:5px 12px;font-size:12.5px;cursor:pointer;font-weight:600;color:var(--muted);background:#fff}
+.chip.on{background:var(--ink);color:#fff;border-color:var(--ink)}
+.chip.busy{background:#fdeceb;border-color:#f5c6c2;color:var(--red)}
+.lock-wrap{position:fixed;inset:0;background:var(--bg);display:flex;align-items:center;justify-content:center;z-index:50}
+.lock-card{background:#fff;border:1px solid var(--line);border-radius:20px;padding:30px;width:360px;box-shadow:0 10px 40px rgba(0,0,0,.08)}
+.lock-card input{width:100%;margin:8px 0;padding:11px}
+.lock-card button{width:100%;margin-top:6px}
+.err{color:var(--red);font-size:13px;margin-top:8px;min-height:17px;text-align:center}
+.photo{max-width:110px;max-height:80px;border-radius:8px;border:1px solid var(--line);cursor:pointer}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.bar-row{margin-bottom:12px}
+.bar-track{height:14px;border-radius:8px;background:#f0ede4;overflow:hidden;margin-top:4px}
+.bar-fill{height:100%;border-radius:8px}
+.photo-modal{position:fixed;inset:0;background:rgba(0,0,0,.7);display:flex;align-items:center;justify-content:center;z-index:60;cursor:pointer}
+.photo-modal img{max-width:92vw;max-height:92vh;border-radius:12px}
+textarea{border:1px solid var(--line);border-radius:10px;padding:8px 12px;font-size:14px;font-family:inherit;width:100%}
+@media(max-width:700px){.grid2{grid-template-columns:1fr}.who{min-width:70px}}
