@@ -51,19 +51,51 @@ const jsonDriver = {
 }
 
 /* ---------- Postgres-драйвер ---------- */
-let pgClient = null
+// Pool вместо одиночного клиента: пулер периодически рвёт соединения,
+// пул сам выбрасывает битые клиенты и переподключается.
+let pgPool = null
+async function pgQuery(sql, params) {
+  if (!pgPool) {
+    const { Pool } = await import('pg')
+    pgPool = new Pool({
+      connectionString: config.databaseUrl,
+      ssl: { rejectUnauthorized: false },
+      max: 3,
+      idleTimeoutMillis: 8000,
+      connectionTimeoutMillis: 15000,
+    })
+    pgPool.on('error', (e) => console.error('pg pool error:', e.message))
+  }
+  try {
+    return await pgPool.query(sql, params)
+  } catch (e) {
+    // транзиентный обрыв пулера — один повтор (пул сам выбросил битый клиент)
+    if (!/ECONNRESET|ETIMEDOUT|Connection terminated|not queryable/i.test(e.message)) throw e
+    await new Promise(r => setTimeout(r, 600))
+    return pgPool.query(sql, params)
+  }
+}
 const pgDriver = {
   async init() {
-    const { Client } = await import('pg')
-    pgClient = new Client({ connectionString: config.databaseUrl, ssl: config.isProd ? { rejectUnauthorized: false } : undefined })
-    await pgClient.connect()
-    for (const c of COLLECTIONS) {
-      await pgClient.query(`CREATE TABLE IF NOT EXISTS ${c} (id SERIAL PRIMARY KEY, data JSONB NOT NULL)`)
-      const { rows } = await pgClient.query(`SELECT id, data FROM ${c} ORDER BY id`)
-      mem[c] = rows.map(r => ({ id: r.id, ...r.data }))
-      const { rows: s } = await pgClient.query(`SELECT COALESCE(MAX(id),0) AS m FROM ${c}`)
-      seq[c] = Number(s[0].m)
+    // пулер может резать свежие соединения — инициализация с повторами
+    let lastErr = null
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        for (const c of COLLECTIONS) {
+          await pgQuery(`CREATE TABLE IF NOT EXISTS ${c} (id SERIAL PRIMARY KEY, data JSONB NOT NULL)`)
+          const { rows } = await pgQuery(`SELECT id, data FROM ${c} ORDER BY id`)
+          mem[c] = rows.map(r => ({ id: r.id, ...r.data }))
+          const { rows: s } = await pgQuery(`SELECT COALESCE(MAX(id),0) AS m FROM ${c}`)
+          seq[c] = Number(s[0].m)
+        }
+        return
+      } catch (e) {
+        lastErr = e
+        console.error(`pg init attempt ${attempt + 1} failed:`, e.message)
+        await new Promise(r => setTimeout(r, 1500))
+      }
     }
+    throw lastErr
   },
   nextId(c) { return null }, // id выдаёт SERIAL
   afterMutation() {},
@@ -72,12 +104,12 @@ const pgDriver = {
 
 async function pgInsert(c, obj) {
   const { id, ...data } = obj
-  const { rows } = await pgClient.query(`INSERT INTO ${c} (data) VALUES ($1) RETURNING id`, [JSON.stringify(data)])
+  const { rows } = await pgQuery(`INSERT INTO ${c} (data) VALUES ($1) RETURNING id`, [JSON.stringify(data)])
   return rows[0].id
 }
 async function pgUpdate(c, id, obj) {
   const { id: _, ...data } = obj
-  await pgClient.query(`UPDATE ${c} SET data = $1 WHERE id = $2`, [JSON.stringify(data), id])
+  await pgQuery(`UPDATE ${c} SET data = $1 WHERE id = $2`, [JSON.stringify(data), id])
 }
 
 /* ---------- Публичный API ---------- */
@@ -114,7 +146,7 @@ export const store = {
     const i = mem[c].findIndex(r => r.id === Number(id))
     if (i < 0) return false
     mem[c].splice(i, 1)
-    if (config.databaseUrl) await pgClient.query(`DELETE FROM ${c} WHERE id = $1`, [id])
+    if (config.databaseUrl) await pgQuery(`DELETE FROM ${c} WHERE id = $1`, [id])
     driver.afterMutation()
     return true
   },

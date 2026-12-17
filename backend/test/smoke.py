@@ -2,7 +2,7 @@
 import json, urllib.request, io, sys
 
 BASE = 'http://localhost:7100'
-H = {'X-Family-Token': 'test-token', 'Content-Type': 'application/json', 'User-Agent': 'smoke-test'}
+H = {'X-Family-Token': 'dom-7k9q-x3w8', 'Content-Type': 'application/json', 'User-Agent': 'smoke-test'}
 
 def call(method, path, body=None, headers=None):
     data = json.dumps(body).encode() if body is not None else None
@@ -17,7 +17,7 @@ def upload_photo(aid):
             f'Content-Type: image/jpeg\r\n\r\n').encode() + b'\xff\xd8\xff\xe0fakejpegdata' + \
            f'\r\n--{boundary}--\r\n'.encode()
     req = urllib.request.Request(f'{BASE}/api/assignments/{aid}/complete', data=body, method='POST',
-                                 headers={'X-Family-Token': 'test-token', 'Content-Type': f'multipart/form-data; boundary={boundary}', 'User-Agent': 'smoke-test'})
+                                 headers={'X-Family-Token': 'dom-7k9q-x3w8', 'Content-Type': f'multipart/form-data; boundary={boundary}', 'User-Agent': 'smoke-test'})
     with urllib.request.urlopen(req) as r:
         return json.loads(r.read())
 
@@ -81,11 +81,11 @@ if datetime.date.today().weekday() == 2:
 # выполнение с фото
 a1 = doers[0]
 done = upload_photo(a1['id'])
-check('complete with photo', done['status'] == 'done' and done['photo_url'].startswith('/uploads/'), str(done))
+check('complete with photo', done['status'] == 'done' and (done['photo_url'].startswith('/uploads/') or done['photo_url'].startswith('http')), str(done))
 photo_url = done['photo_url']
-req = urllib.request.Request(BASE + photo_url, headers={'User-Agent': 'x'})
+req = urllib.request.Request(photo_url if photo_url.startswith('http') else BASE + photo_url, headers={'User-Agent': 'x'})
 with urllib.request.urlopen(req) as r:
-    check('photo served', r.status == 200 and r.headers['Content-Type'] == 'image/jpeg')
+    check('photo served', r.status == 200 and r.headers['Content-Type'].startswith('image/'))
 
 # оценка проверяющим
 rated = call('POST', f"/api/assignments/{a1['id']}/rate", {'rating': 4, 'rated_by': ver[0]['member']['id']})

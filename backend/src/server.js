@@ -385,6 +385,7 @@ async function handle(req, res) {
     const result = await r.handler(req, body, params)
     send(res, 200, result ?? { ok: true })
   } catch (e) {
+    console.error('API error:', req.method, path, '-', e.message)
     send(res, e.status || 500, { error: e.message || 'internal error' })
   }
 }
