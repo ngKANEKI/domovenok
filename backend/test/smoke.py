@@ -1,7 +1,7 @@
 # Smoke-тест API «Домовёнка» (через urllib, User-Agent обязателен)
 import json, urllib.request, io, sys
 
-BASE = 'http://localhost:7100'
+BASE = 'https://domovenok-fbc5.onrender.com'
 H = {'X-Family-Token': 'dom-7k9q-x3w8', 'Content-Type': 'application/json', 'User-Agent': 'smoke-test'}
 
 def call(method, path, body=None, headers=None):
