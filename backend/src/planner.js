@@ -1,0 +1,198 @@
+// Бизнес-логика: честное распределение задач с баллами.
+// Правила (согласованы с семьёй):
+//  - своя комната каждого — ответственность самого, в систему не входит
+//  - назначения: свободные люди с наименьшей суммой баллов за 30 дней
+//  - баллы исполнителя = base_points * оценка_проверяющего / 5 (округление)
+//  - проверяющий получает 1 балл за день проверки
+//  - начальник условной задачи получает 50% от base_points (за организацию)
+//  - исполнители условной задачи делят base_points * оценка / 5 поровну
+//  - просроченные невыполненные задачи вечером становятся «пропущенными» (0 баллов)
+import { store } from './store.js'
+
+export const todayStr = (d = new Date()) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+
+export function addDays(dateStr, n) {
+  const d = new Date(dateStr + 'T00:00:00')
+  d.setDate(d.getDate() + n)
+  return todayStr(d)
+}
+
+const ANCHOR = '2026-01-01' // репер для периодичности freq_days
+
+/* ---------- баллы за период ---------- */
+export function pointsByMember(days = 30) {
+  const from = addDays(todayStr(), -(days - 1))
+  const out = {}
+  const bump = (id, pts, kind) => {
+    if (!id) return
+    const o = (out[id] ||= { points_total: 0, points_doer: 0, points_boss: 0, points_verifier: 0, done_count: 0, missed_count: 0, rating_sum: 0, rating_n: 0 })
+    o.points_total += pts
+    o['points_' + kind] = (o['points_' + kind] || 0) + pts
+  }
+  for (const a of store.all('assignments')) {
+    if (a.date < from) continue
+    if (a.role === 'verifier') { bump(a.member_id, a.points || 0, 'verifier'); continue }
+    bump(a.member_id, a.points || 0, a.role === 'boss' ? 'boss' : 'doer')
+    if (a.status === 'done') { bump(a.member_id, 0, 'doer'); out[a.member_id].done_count++ }
+    if (a.status === 'missed') out[a.member_id].missed_count++
+    if (a.rating) { out[a.member_id].rating_sum += a.rating; out[a.member_id].rating_n++ }
+  }
+  for (const c of store.all('conditional_tasks')) {
+    if (c.status !== 'done' || c.date < from) continue
+    // баллы условных задач лежат в c.points_split = {member_id: pts}
+    for (const [mid, pts] of Object.entries(c.points_split || {})) {
+      const o = (out[mid] ||= { points_total: 0, points_doer: 0, points_boss: 0, points_verifier: 0, done_count: 0, missed_count: 0, rating_sum: 0, rating_n: 0 })
+      o.points_total += pts
+      if (Number(mid) === c.boss_id) o.points_boss += pts; else o.points_doer += pts
+      o.done_count++
+      if (c.rating) { o.rating_sum += c.rating; o.rating_n++ }
+    }
+  }
+  return out
+}
+
+/* ---------- занятость ---------- */
+const toMin = (t) => { const [h, m] = (t || '00:00').split(':').map(Number); return h * 60 + (m || 0) }
+const overlaps = (s1, e1, s2, e2) => s1 < e2 && s2 < e1
+
+// Ключи weekly_schedule: 0 = Пн ... 6 = Вс
+const dowKey = (dateStr) => (new Date(dateStr + 'T00:00:00').getDay() + 6) % 7
+
+// Окно задачи; если не задано — считаем окном 09:00–21:00 для проверки «занят весь день».
+export function freeMinutes(member, date, timeStart, timeEnd) {
+  const ws = member.weekly_schedule || {}
+  const dayBusy = Array.isArray(ws[dowKey(date)]) ? ws[dowKey(date)] : (Array.isArray(ws[String(dowKey(date))]) ? ws[String(dowKey(date))] : [])
+  const evs = store.find('member_events', e => e.member_id === member.id && e.date === date)
+  const winS = toMin(timeStart || '09:00'), winE = toMin(timeEnd || '21:00')
+  for (const iv of dayBusy) if (overlaps(winS, winE, toMin(iv.start), toMin(iv.end))) return false
+  for (const ev of evs) {
+    if (!ev.start) return false // событие на весь день
+    const eEnd = ev.end || ev.start
+    if (overlaps(winS, winE, toMin(ev.start), toMin(eEnd))) return false
+  }
+  return true
+}
+
+/* ---------- генерация плана на день ---------- */
+export async function markMissed() {
+  const t = todayStr()
+  for (const a of store.all('assignments')) {
+    if (a.status === 'pending' && a.date < t) await store.update('assignments', a.id, { status: 'missed' })
+  }
+}
+
+export async function generatePlan(date) {
+  await markMissed()
+  const existing = store.find('assignments', a => a.date === date)
+  if (existing.length) return existing
+
+  const members = store.all('members')
+  if (!members.length) return []
+  const pts = pointsByMember(30)
+
+  const tasksDue = store.find('task_types', t => t.active !== false).filter(t => {
+    const diff = Math.round((new Date(date + 'T00:00:00') - new Date(ANCHOR + 'T00:00:00')) / 86400000)
+    return diff % Math.max(1, t.freq_days || 1) === 0
+  })
+
+  // Проверяющий: свободный весь день (без окна), с минимумом проверок за 30 дней.
+  const verifierCount = (id) => store.find('assignments', a => a.member_id === id && a.role === 'verifier' && a.date >= addDays(date, -30)).length
+  const freeAllDay = (m) => freeMinutes(m, date, '00:00', '23:59')
+  const verifier = members.filter(freeAllDay).sort((a, b) => verifierCount(a.id) - verifierCount(b.id))[0] || null
+
+  const doerPool = (task) => members
+    .filter(m => m.id !== verifier?.id)
+    .filter(m => !task.males_only || m.is_male)
+    .filter(m => freeMinutes(m, date, task.time_start, task.time_end))
+
+  const made = []
+  for (const task of tasksDue) {
+    const pool = doerPool(task)
+      .sort((a, b) => (pts[a.id]?.points_total || 0) - (pts[b.id]?.points_total || 0))
+    const chosen = pool.slice(0, Math.max(1, task.min_people || 1))
+    for (const m of chosen) {
+      made.push(await store.insert('assignments', {
+        date,
+        task_type_id: task.id,
+        conditional_task_id: null,
+        member_id: m.id,
+        role: 'doer',
+        status: 'pending',
+        photo_url: null, rating: null, rated_by: null,
+        points: 0,
+        created_at: new Date().toISOString(),
+      }))
+    }
+  }
+  if (verifier) {
+    made.push(await store.insert('assignments', {
+      date,
+      task_type_id: null,
+      conditional_task_id: null,
+      member_id: verifier.id,
+      role: 'verifier',
+      status: 'done', // проверка состоялась сам фактом дня; балл начисляется при выставлении оценок
+      photo_url: null, rating: null, rated_by: null,
+      points: 0,
+      created_at: new Date().toISOString(),
+    }))
+  }
+  return made
+}
+
+/* ---------- закрытие и оценки ---------- */
+export function taskOf(a) {
+  return a.task_type_id ? store.get('task_types', a.task_type_id) : null
+}
+
+export async function completeAssignment(id, photoUrl) {
+  const a = store.get('assignments', id)
+  if (!a) throw httpErr(404, 'Назначение не найдено')
+  if (a.role === 'verifier') throw httpErr(400, 'Проверяющий задачу не выполняет')
+  if (a.status === 'done') return a
+  const task = taskOf(a)
+  const base = a.conditional_task_id
+    ? (store.get('conditional_tasks', a.conditional_task_id)?.base_points || 1)
+    : (task?.base_points || 1)
+  return store.update('assignments', id, { status: 'done', photo_url: photoUrl, points: base })
+}
+
+export async function rateAssignment(id, rating, ratedBy) {
+  const a = store.get('assignments', id)
+  if (!a) throw httpErr(404, 'Назначение не найдено')
+  if (a.status !== 'done') throw httpErr(400, 'Оценивать можно только выполненное')
+  const r = Math.max(1, Math.min(5, Number(rating) || 5))
+  const base = a.conditional_task_id
+    ? (store.get('conditional_tasks', a.conditional_task_id)?.base_points || 1)
+    : (taskOf(a)?.base_points || 1)
+  const pts = Math.round(base * r / 5)
+  await store.update('assignments', id, { rating: r, rated_by: ratedBy, points: pts })
+  // проверяющий дня получает 1 балл (один раз)
+  const verifier = store.find('assignments', x => x.date === a.date && x.role === 'verifier')[0]
+  if (verifier && !verifier.points) await store.update('assignments', verifier.id, { points: 1 })
+  return store.get('assignments', id)
+}
+
+export function httpErr(code, msg) { const e = new Error(msg); e.status = code; return e }
+
+/* ---------- сериализация ---------- */
+export function joinAssignment(a) {
+  const m = store.get('members', a.member_id)
+  const t = taskOf(a)
+  const c = a.conditional_task_id ? store.get('conditional_tasks', a.conditional_task_id) : null
+  return {
+    ...a,
+    member: m ? { id: m.id, name: m.name, color: m.color } : null,
+    task_name: t?.name || c?.name || 'задача',
+    task_time_start: t?.time_start || null,
+    task_time_end: t?.time_end || null,
+  }
+}
+
+export function joinConditional(c) {
+  const helpers = store.find('conditional_helpers', h => h.task_id === c.id)
+    .map(h => ({ ...h, name: store.get('members', h.member_id)?.name || '?' }))
+  const boss = c.boss_id ? store.get('members', c.boss_id) : null
+  return { ...c, helpers, boss: boss ? { id: boss.id, name: boss.name } : null }
+}
