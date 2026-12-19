@@ -72,7 +72,7 @@ function route(method, pattern, handler) {
 }
 
 // --- health ---
-route('GET', '/api/health', async () => ({ ok: true, ts: new Date().toISOString() }))
+route('GET', '/api/health', async () => ({ ok: true, v: 'planner-v2', ts: new Date().toISOString() }))
 
 // --- members ---
 route('GET', '/api/members', async () => store.all('members').map(m => ({
