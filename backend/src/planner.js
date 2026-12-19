@@ -106,12 +106,24 @@ export async function generatePlan(date) {
     .filter(m => !task.males_only || m.is_male)
     .filter(m => freeMinutes(m, date, task.time_start, task.time_end))
 
+  // Честность: баллы начисляются только после выполнения, поэтому на «холодной»
+  // системе все равны и задачи скапливаются у первых в списке. Учитываем также
+  // вес уже назначенных, но ещё не выполненных задач (и будущих — тоже).
+  const pendingLoad = {}
+  for (const a of store.all('assignments')) {
+    if (a.status !== 'pending' || a.role !== 'doer') continue
+    const t = a.task_type_id ? store.get('task_types', a.task_type_id) : null
+    pendingLoad[a.member_id] = (pendingLoad[a.member_id] || 0) + (t?.base_points || 0)
+  }
+  const score = (id) => (pts[id]?.points_total || 0) + (pendingLoad[id] || 0)
+
   const made = []
   for (const task of tasksDue) {
     const pool = doerPool(task)
-      .sort((a, b) => (pts[a.id]?.points_total || 0) - (pts[b.id]?.points_total || 0))
+      .sort((a, b) => score(a.id) - score(b.id) || members.indexOf(a) - members.indexOf(b))
     const chosen = pool.slice(0, Math.max(1, task.min_people || 1))
     for (const m of chosen) {
+      pendingLoad[m.id] = (pendingLoad[m.id] || 0) + (task.base_points || 0)
       made.push(await store.insert('assignments', {
         date,
         task_type_id: task.id,
