@@ -345,7 +345,8 @@ route('GET', '/api/stats/series', async (req) => {
 async function handle(req, res) {
   // CORS
   const origin = req.headers.origin
-  if (origin && (config.allowedOrigins.includes(origin) || (!config.allowedOrigins.length && /localhost|127\.0\.0\.1|\.github\.io$/.test(origin)))) {
+  const allowed = config.allowedOrigins.map(o => String(o).toLowerCase())
+  if (origin && (allowed.includes(String(origin).toLowerCase()) || (!allowed.length && /localhost|127\.0\.0\.1|\.github\.io$/.test(origin)))) {
     res.setHeader('Access-Control-Allow-Origin', origin)
     res.setHeader('Vary', 'Origin')
   }
