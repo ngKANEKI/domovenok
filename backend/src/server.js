@@ -172,6 +172,15 @@ route('POST', '/api/plan/generate', async (_req, body) => {
   return { date, count: rows.length }
 })
 
+route('POST', '/api/plan/regenerate', async (_req, body) => {
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(body.date || '') ? body.date : todayStr()
+  for (const a of store.find('assignments', x => x.date === date)) {
+    await store.remove('assignments', a.id)
+  }
+  const rows = await generatePlan(date)
+  return { date, count: rows.length }
+})
+
 route('GET', '/api/plan', async (req) => {
   await markMissed()
   const u = new URL(req.url, 'http://x')
