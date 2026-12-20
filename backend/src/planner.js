@@ -101,8 +101,11 @@ export async function generatePlan(date) {
   const freeAllDay = (m) => freeMinutes(m, date, '00:00', '23:59')
   const verifier = members.filter(freeAllDay).sort((a, b) => verifierCount(a.id) - verifierCount(b.id))[0] || null
 
+  // Если задач больше, чем людей минус проверяющий, проверяющий тоже работает:
+  // лучше по одной задаче у всех, чем две у кого-то одного.
+  const tight = tasksDue.length > members.length - 1
   const doerPool = (task) => members
-    .filter(m => m.id !== verifier?.id)
+    .filter(m => tight || m.id !== verifier?.id)
     .filter(m => !task.males_only || m.is_male)
     .filter(m => freeMinutes(m, date, task.time_start, task.time_end))
 
