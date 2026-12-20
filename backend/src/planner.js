@@ -118,12 +118,18 @@ export async function generatePlan(date) {
   const score = (id) => (pts[id]?.points_total || 0) + (pendingLoad[id] || 0)
 
   const made = []
+  const dayCount = {} // сколько задач уже назначено человеку в ЭТОТ день
   for (const task of tasksDue) {
-    const pool = doerPool(task)
+    let pool = doerPool(task)
       .sort((a, b) => score(a.id) - score(b.id) || members.indexOf(a) - members.indexOf(b))
+    // Правило «каждый делает понемногу»: не более 1 задачи на человека в день.
+    // Двойное назначение — только если свободных людей меньше, чем задач.
+    const fresh = pool.filter(m => !dayCount[m.id])
+    if (fresh.length >= Math.max(1, task.min_people || 1)) pool = fresh
     const chosen = pool.slice(0, Math.max(1, task.min_people || 1))
     for (const m of chosen) {
       pendingLoad[m.id] = (pendingLoad[m.id] || 0) + (task.base_points || 0)
+      dayCount[m.id] = (dayCount[m.id] || 0) + 1
       made.push(await store.insert('assignments', {
         date,
         task_type_id: task.id,
