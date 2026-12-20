@@ -59,19 +59,32 @@ const overlaps = (s1, e1, s2, e2) => s1 < e2 && s2 < e1
 // Ключи weekly_schedule: 0 = Пн ... 6 = Вс
 const dowKey = (dateStr) => (new Date(dateStr + 'T00:00:00').getDay() + 6) % 7
 
-// Окно задачи; если не задано — считаем окном 09:00–21:00 для проверки «занят весь день».
-export function freeMinutes(member, date, timeStart, timeEnd) {
+// Окно задачи. Для задачи человек подходит, если в окне у него достаточно
+// свободного времени (>= MIN_FREE_MIN или всё окно, если оно короче) — можно
+// же убраться вечером, если утром занят. Для роли проверяющего нужен строго
+// свободный день (strict: ни одного пересечения).
+export function freeMinutes(member, date, timeStart, timeEnd, strict = false) {
+  const MIN_FREE_MIN = 180
   const ws = member.weekly_schedule || {}
   const dayBusy = Array.isArray(ws[dowKey(date)]) ? ws[dowKey(date)] : (Array.isArray(ws[String(dowKey(date))]) ? ws[String(dowKey(date))] : [])
   const evs = store.find('member_events', e => e.member_id === member.id && e.date === date)
   const winS = toMin(timeStart || '09:00'), winE = toMin(timeEnd || '21:00')
-  for (const iv of dayBusy) if (overlaps(winS, winE, toMin(iv.start), toMin(iv.end))) return false
+  const blocks = dayBusy.map(iv => [toMin(iv.start), toMin(iv.end)])
   for (const ev of evs) {
     if (!ev.start) return false // событие на весь день
-    const eEnd = ev.end || ev.start
-    if (overlaps(winS, winE, toMin(ev.start), toMin(eEnd))) return false
+    blocks.push([toMin(ev.start), toMin(ev.end || ev.start)])
   }
-  return true
+  if (strict) {
+    for (const [s, e] of blocks) if (overlaps(winS, winE, s, e)) return false
+    return true
+  }
+  // свободные минуты внутри окна
+  let free = winE - winS
+  for (const [s, e] of blocks) {
+    const ovS = Math.max(winS, s), ovE = Math.min(winE, e)
+    if (ovS < ovE) free -= ovE - ovS
+  }
+  return free >= Math.min(MIN_FREE_MIN, winE - winS)
 }
 
 /* ---------- генерация плана на день ---------- */
@@ -98,7 +111,7 @@ export async function generatePlan(date) {
 
   // Проверяющий: свободный весь день (без окна), с минимумом проверок за 30 дней.
   const verifierCount = (id) => store.find('assignments', a => a.member_id === id && a.role === 'verifier' && a.date >= addDays(date, -30)).length
-  const freeAllDay = (m) => freeMinutes(m, date, '00:00', '23:59')
+  const freeAllDay = (m) => freeMinutes(m, date, '00:00', '23:59', true)
   const verifier = members.filter(freeAllDay).sort((a, b) => verifierCount(a.id) - verifierCount(b.id))[0] || null
 
   // Если задач больше, чем людей минус проверяющий, проверяющий тоже работает:
