@@ -98,10 +98,9 @@ export async function markMissed() {
 export async function generatePlan(date) {
   await markMissed()
   const existing = store.find('assignments', a => a.date === date)
-  if (existing.length) return existing
 
   const members = store.all('members')
-  if (!members.length) return []
+  if (!members.length) return existing
   const pts = pointsByMember(30)
 
   const tasksDue = store.find('task_types', t => t.active !== false).filter(t => {
@@ -109,10 +108,21 @@ export async function generatePlan(date) {
     return diff % Math.max(1, t.freq_days || 1) === 0
   })
 
-  // Проверяющий: свободный весь день (без окна), с минимумом проверок за 30 дней.
+  // День «полон», когда все выпавшие задачи имеют исполнителей и есть проверяющий.
+  const missingTasks = tasksDue.filter(t => !existing.some(a => a.role === 'doer' && a.task_type_id === t.id))
+  const hasVerifier = existing.some(a => a.role === 'verifier')
+  if (!missingTasks.length && hasVerifier) return existing
+
+  // Проверяющий: свободный весь день (без окна), с минимумом проверок за 30 дней,
+  // в первую очередь из тех, у кого в этот день ещё нет задач.
+  const dayCount = {} // сколько задач уже назначено человеку в ЭТОТ день
+  for (const a of existing) if (a.role === 'doer') dayCount[a.member_id] = (dayCount[a.member_id] || 0) + 1
   const verifierCount = (id) => store.find('assignments', a => a.member_id === id && a.role === 'verifier' && a.date >= addDays(date, -30)).length
   const freeAllDay = (m) => freeMinutes(m, date, '00:00', '23:59', true)
-  const verifier = members.filter(freeAllDay).sort((a, b) => verifierCount(a.id) - verifierCount(b.id))[0] || null
+  const existingVerifier = existing.find(a => a.role === 'verifier')
+  const verifier = existingVerifier
+    ? members.find(m => m.id === existingVerifier.member_id) || null
+    : members.filter(freeAllDay).sort((a, b) => (dayCount[a.id] ? 1 : 0) - (dayCount[b.id] ? 1 : 0) || verifierCount(a.id) - verifierCount(b.id))[0] || null
 
   // Если задач больше, чем людей минус проверяющий, проверяющий тоже работает:
   // лучше по одной задаче у всех, чем две у кого-то одного.
@@ -134,8 +144,7 @@ export async function generatePlan(date) {
   const score = (id) => (pts[id]?.points_total || 0) + (pendingLoad[id] || 0)
 
   const made = []
-  const dayCount = {} // сколько задач уже назначено человеку в ЭТОТ день
-  for (const task of tasksDue) {
+  for (const task of missingTasks) {
     let pool = doerPool(task)
       .sort((a, b) => score(a.id) - score(b.id) || members.indexOf(a) - members.indexOf(b))
     // Правило «каждый делает понемногу»: не более 1 задачи на человека в день.
@@ -159,7 +168,7 @@ export async function generatePlan(date) {
       }))
     }
   }
-  if (verifier) {
+  if (verifier && !existingVerifier) {
     made.push(await store.insert('assignments', {
       date,
       task_type_id: null,
