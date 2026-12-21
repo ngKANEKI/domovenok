@@ -150,6 +150,16 @@ route('POST', '/api/tasks', async (_req, body) => {
   })
 })
 
+// Изменение настроек задачи меняет, какие задачи должны выпадать в будущие дни.
+// Сбрасываем все ещё не выполненные назначения с сегодняшнего дня —
+// план пересоберётся лениво при следующем запросе.
+async function invalidateFuturePlans() {
+  const t = todayStr()
+  for (const a of store.find('assignments', x => x.date >= t && x.status === 'pending')) {
+    await store.remove('assignments', a.id)
+  }
+}
+
 route('PUT', '/api/tasks/:id', async (_req, body, p) => {
   const t = store.get('task_types', p.id)
   if (!t) throw httpErr(404, 'Не найдена')
@@ -157,11 +167,14 @@ route('PUT', '/api/tasks/:id', async (_req, body, p) => {
   for (const k of ['name', 'time_start', 'time_end']) if (body[k] !== undefined) patch[k] = str(body[k])
   for (const k of ['freq_days', 'base_points', 'min_people']) if (body[k] !== undefined) patch[k] = num(body[k], t[k])
   for (const k of ['males_only', 'active']) if (body[k] !== undefined) patch[k] = !!body[k]
-  return store.update('task_types', p.id, patch)
+  const updated = await store.update('task_types', p.id, patch)
+  await invalidateFuturePlans()
+  return updated
 })
 
 route('DELETE', '/api/tasks/:id', async (_req, _b, p) => {
   await store.remove('task_types', p.id)
+  await invalidateFuturePlans()
   return { ok: true }
 })
 
