@@ -34,6 +34,8 @@ export function pointsByMember(days = 30) {
     if (a.date < from) continue
     if (a.role === 'verifier') { bump(a.member_id, a.points || 0, 'verifier'); continue }
     bump(a.member_id, a.points || 0, a.role === 'boss' ? 'boss' : 'doer')
+    // баллы помощников по вызову в помощь — тоже учитываются в «честности»
+    for (const [mid, pts] of Object.entries(a.helper_points || {})) bump(Number(mid), pts, 'doer')
     if (a.status === 'done') { bump(a.member_id, 0, 'doer'); out[a.member_id].done_count++ }
     if (a.status === 'missed') out[a.member_id].missed_count++
     if (a.rating) { out[a.member_id].rating_sum += a.rating; out[a.member_id].rating_n++ }
@@ -88,6 +90,14 @@ export function freeMinutes(member, date, timeStart, timeEnd, strict = false) {
 }
 
 /* ---------- генерация плана на день ---------- */
+export const HELPER_SHARE = 0.6 // доля баллов исполнителя, которую получает помощник
+
+export function basePointsOf(a) {
+  if (a.points_base) return a.points_base
+  if (a.conditional_task_id) return store.get('conditional_tasks', a.conditional_task_id)?.base_points || 1
+  return taskOf(a)?.base_points || 1
+}
+
 export async function markMissed() {
   const t = todayStr()
   for (const a of store.all('assignments')) {
@@ -138,8 +148,9 @@ export async function generatePlan(date) {
   const pendingLoad = {}
   for (const a of store.all('assignments')) {
     if (a.status !== 'pending' || a.role !== 'doer') continue
-    const t = a.task_type_id ? store.get('task_types', a.task_type_id) : null
-    pendingLoad[a.member_id] = (pendingLoad[a.member_id] || 0) + (t?.base_points || 0)
+    const b = basePointsOf(a)
+    pendingLoad[a.member_id] = (pendingLoad[a.member_id] || 0) + b
+    for (const h of a.helpers || []) pendingLoad[h] = (pendingLoad[h] || 0) + b * HELPER_SHARE
   }
   const score = (id) => (pts[id]?.points_total || 0) + (pendingLoad[id] || 0)
 
@@ -194,11 +205,7 @@ export async function completeAssignment(id, photoUrl) {
   if (!a) throw httpErr(404, 'Назначение не найдено')
   if (a.role === 'verifier') throw httpErr(400, 'Проверяющий задачу не выполняет')
   if (a.status === 'done') return a
-  const task = taskOf(a)
-  const base = a.conditional_task_id
-    ? (store.get('conditional_tasks', a.conditional_task_id)?.base_points || 1)
-    : (task?.base_points || 1)
-  return store.update('assignments', id, { status: 'done', photo_url: photoUrl, points: base })
+  return store.update('assignments', id, { status: 'done', photo_url: photoUrl, points: basePointsOf(a) })
 }
 
 export async function rateAssignment(id, rating, ratedBy) {
@@ -206,14 +213,99 @@ export async function rateAssignment(id, rating, ratedBy) {
   if (!a) throw httpErr(404, 'Назначение не найдено')
   if (a.status !== 'done') throw httpErr(400, 'Оценивать можно только выполненное')
   const r = Math.max(1, Math.min(5, Number(rating) || 5))
-  const base = a.conditional_task_id
-    ? (store.get('conditional_tasks', a.conditional_task_id)?.base_points || 1)
-    : (taskOf(a)?.base_points || 1)
+  const base = basePointsOf(a)
   const pts = Math.round(base * r / 5)
-  await store.update('assignments', id, { rating: r, rated_by: ratedBy, points: pts })
+  const helperPoints = {}
+  for (const h of a.helpers || []) helperPoints[h] = Math.round(base * HELPER_SHARE * r / 5)
+  await store.update('assignments', id, { rating: r, rated_by: ratedBy, points: pts, helper_points: helperPoints })
   // проверяющий дня получает 1 балл (один раз)
   const verifier = store.find('assignments', x => x.date === a.date && x.role === 'verifier')[0]
   if (verifier && !verifier.points) await store.update('assignments', verifier.id, { points: 1 })
+  return store.get('assignments', id)
+}
+
+/* ---------- помощь и ручные назначения ---------- */
+export function createManualAssignment({ taskTypeId, customName, memberIds, date, requestedBy, pointsBase }) {
+  const mIds = (memberIds || []).map(Number).filter(Boolean)
+  if (!mIds.length) throw httpErr(400, 'Укажите хотя бы одного исполнителя')
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(date || '') ? date : todayStr()
+  const task = taskTypeId ? store.get('task_types', Number(taskTypeId)) : null
+  const name = task?.name || (customName || '').trim()
+  if (!name) throw httpErr(400, 'Нужно название задачи')
+  const base = Math.max(1, Number(pointsBase) || task?.base_points || 2)
+  // Первый в списке — основной исполнитель, остальные сразу идут помощниками (все получают баллы)
+  return store.insert('assignments', {
+    date: day,
+    task_type_id: task?.id || null,
+    custom_name: task ? null : name,
+    points_base: base,
+    conditional_task_id: null,
+    member_id: Number(mIds[0]),
+    helpers: mIds.slice(1),
+    helper_points: {},
+    requested_by: requestedBy ? Number(requestedBy) : null,
+    manual: true,
+    role: 'doer',
+    status: 'pending',
+    photo_url: null, rating: null, rated_by: null,
+    points: 0,
+    created_at: new Date().toISOString(),
+  })
+}
+
+// Автоподбор помощника: свободный в окне задачи, не основной исполнитель, без задач сегодня в приоритете, с минимальным весом нагрузки
+export function pickFairHelper(a) {
+  const members = store.all('members')
+  const pts = pointsByMember(30)
+  const load = {}
+  const dayCount = {}
+  for (const x of store.all('assignments')) {
+    if (x.status === 'pending' && x.role === 'doer') {
+      const b = basePointsOf(x)
+      load[x.member_id] = (load[x.member_id] || 0) + b
+      for (const h of x.helpers || []) load[h] = (load[h] || 0) + b * HELPER_SHARE
+    }
+    if (x.date === a.date && x.role === 'doer') dayCount[x.member_id] = (dayCount[x.member_id] || 0) + 1
+  }
+  const taken = new Set([a.member_id, ...(a.helpers || [])])
+  const candidates = members.filter(m =>
+    !taken.has(m.id) &&
+    m.role !== 'verifier' &&
+    freeMinutes(m, a.date, taskOf(a)?.time_start || null, taskOf(a)?.time_end || null))
+  const scored = candidates.map(m => ({
+    m,
+    todayBusy: dayCount[m.id] || 0,
+    verifierToday: store.find('assignments', x => x.date === a.date && x.role === 'verifier' && x.member_id === m.id).length,
+    score: (pts[m.id]?.points_total || 0) + (load[m.id] || 0),
+  }))
+  scored.sort((x, y) => x.todayBusy - y.todayBusy || x.score - y.score || x.verifierToday - y.verifierToday)
+  return scored[0]?.m || null
+}
+
+export async function addHelper(id, { mode = 'choose', memberId = null }) {
+  const a = store.get('assignments', id)
+  if (!a) throw httpErr(404, 'Задача не найдена')
+  if (a.status !== 'pending') throw httpErr(400, 'Задача уже завершена — помощь не нужна')
+  let mid
+  if (mode === 'auto') {
+    const m = pickFairHelper(a)
+    if (!m) throw httpErr(400, 'Нет свободных людей, которых можно позвать')
+    mid = m.id
+  } else {
+    mid = Number(memberId)
+    if (!mid || !store.get('members', mid)) throw httpErr(400, 'Выберите человека')
+    if (mid === a.member_id) throw httpErr(400, 'Этот человек уже основной исполнитель')
+  }
+  const helpers = Array.from(new Set([...(a.helpers || []), mid]))
+  await store.update('assignments', id, { helpers })
+  return store.get('assignments', id)
+}
+
+export async function removeHelper(id, memberId) {
+  const a = store.get('assignments', id)
+  if (!a) throw httpErr(404, 'Задача не найдена')
+  const helpers = (a.helpers || []).filter(x => x !== Number(memberId))
+  await store.update('assignments', id, { helpers })
   return store.get('assignments', id)
 }
 
@@ -224,10 +316,18 @@ export function joinAssignment(a) {
   const m = store.get('members', a.member_id)
   const t = taskOf(a)
   const c = a.conditional_task_id ? store.get('conditional_tasks', a.conditional_task_id) : null
+  const helpers = (a.helpers || []).map(hid => {
+    const hm = store.get('members', hid)
+    return hm ? { id: hm.id, name: hm.name, color: hm.color } : { id: hid, name: '#' + hid, color: '#999' }
+  })
+  const reqBy = a.requested_by ? store.get('members', a.requested_by) : null
   return {
     ...a,
+    base_points: basePointsOf(a),
     member: m ? { id: m.id, name: m.name, color: m.color } : null,
-    task_name: t?.name || c?.name || 'задача',
+    helpers_info: helpers,
+    requested_by_name: reqBy?.name || null,
+    task_name: a.custom_name || t?.name || c?.name || 'задача',
     task_time_start: t?.time_start || null,
     task_time_end: t?.time_end || null,
   }

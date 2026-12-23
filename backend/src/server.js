@@ -7,6 +7,7 @@ import { checkWeather, startWeatherLoop, retentionSweep } from './weather.js'
 import {
   todayStr, addDays, pointsByMember, generatePlan, markMissed,
   completeAssignment, rateAssignment, joinAssignment, joinConditional, httpErr,
+  createManualAssignment, addHelper, removeHelper,
 } from './planner.js'
 import { extname } from 'node:path'
 
@@ -155,7 +156,7 @@ route('POST', '/api/tasks', async (_req, body) => {
 // план пересоберётся лениво при следующем запросе.
 async function invalidateFuturePlans() {
   const t = todayStr()
-  for (const a of store.find('assignments', x => x.date >= t && x.status === 'pending')) {
+  for (const a of store.find('assignments', x => x.date >= t && x.status === 'pending' && !x.manual)) {
     await store.remove('assignments', a.id)
   }
 }
@@ -187,7 +188,7 @@ route('POST', '/api/plan/generate', async (_req, body) => {
 
 route('POST', '/api/plan/regenerate', async (_req, body) => {
   const date = /^\d{4}-\d{2}-\d{2}$/.test(body.date || '') ? body.date : todayStr()
-  for (const a of store.find('assignments', x => x.date === date)) {
+  for (const a of store.find('assignments', x => x.date === date && !x.manual)) {
     await store.remove('assignments', a.id)
   }
   const rows = await generatePlan(date)
@@ -215,6 +216,40 @@ route('GET', '/api/plan', async (req) => {
 })
 
 // --- assignments ---
+route('POST', '/api/assignments', async (_req, body) => {
+  const created = createManualAssignment({
+    taskTypeId: num(body.task_type_id, null) || null,
+    customName: str(body.name),
+    memberIds: Array.isArray(body.member_ids) ? body.member_ids : (num(body.member_id, null) ? [num(body.member_id, null)] : []),
+    date: str(body.date),
+    requestedBy: num(body.requested_by, null),
+    pointsBase: body.base_points !== undefined ? num(body.base_points, 2) : undefined,
+  })
+  return joinAssignment(created)
+})
+
+route('POST', '/api/assignments/:id/help', async (_req, body, p) =>
+  joinAssignment(await addHelper(p.id, { mode: body.mode === 'auto' ? 'auto' : 'choose', memberId: num(body.member_id, null) })))
+
+route('DELETE', '/api/assignments/:id/helpers/:memberId', async (_req, _b, p) =>
+  joinAssignment(await removeHelper(p.id, p.memberId)))
+
+route('DELETE', '/api/assignments/:id', async (_req, _b, p) => {
+  await store.remove('assignments', p.id)
+  return { ok: true }
+})
+
+route('POST', '/api/history/clear', async (_req, body) => {
+  const before = /^\d{4}-\d{2}-\d{2}$/.test(body.before || '') ? body.before : todayStr()
+  let n = 0
+  for (const a of store.find('assignments', x => x.date < before)) { await store.remove('assignments', a.id); n++ }
+  for (const c of store.find('conditional_tasks', x => x.date < before)) {
+    for (const h of store.find('conditional_helpers', hh => hh.task_id === c.id)) await store.remove('conditional_helpers', h.id)
+    await store.remove('conditional_tasks', c.id); n++
+  }
+  return { ok: true, removed: n, before }
+})
+
 route('POST', '/api/assignments/:id/complete', async (req, _b, p) => {
   const { buf, filename } = parsePhotoMultipart(await readBody(req), req.headers['content-type'])
   if (!buf.length) throw httpErr(400, 'Фото обязательно')
@@ -355,6 +390,7 @@ route('GET', '/api/stats/series', async (req) => {
   for (const a of store.all('assignments')) {
     if (a.date < from) continue
     out.push({ date: a.date, member_id: a.member_id, points: a.points || 0 })
+    for (const [mid, pts] of Object.entries(a.helper_points || {})) out.push({ date: a.date, member_id: Number(mid), points: pts })
   }
   for (const c of store.all('conditional_tasks')) {
     if (c.status !== 'done' || c.date < from) continue

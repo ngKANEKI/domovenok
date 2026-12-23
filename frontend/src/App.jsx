@@ -44,8 +44,8 @@ function Login({ onOk }) {
 }
 
 /* ---------- TODAY ---------- */
-function AssignmentRow({ a, iAm, canRate, onRefresh, photoBase }) {
-  const [busy, setBusy] = useState(false); const [rating, setRating] = useState(5)
+function AssignmentRow({ a, iAm, members, canRate, onRefresh }) {
+  const [busy, setBusy] = useState(false); const [rating, setRating] = useState(5); const [pickOpen, setPickOpen] = useState(false)
   const doComplete = async (file) => {
     if (!file) return; setBusy(true)
     try { const fd = new FormData(); fd.append('photo', file); await api.upload(`/api/assignments/${a.id}/complete`, fd); onRefresh() }
@@ -54,10 +54,29 @@ function AssignmentRow({ a, iAm, canRate, onRefresh, photoBase }) {
   const doRate = async () => {
     try { await api.post(`/api/assignments/${a.id}/rate`, { rating: +rating, rated_by: iAm.id }); onRefresh() } catch (e) { alert(e.message) }
   }
+  const askHelp = async (mode, memberId) => {
+    try { await api.post(`/api/assignments/${a.id}/help`, { mode, member_id: memberId }); setPickOpen(false); onRefresh() } catch (e) { alert(e.message) }
+  }
+  const dropHelper = async (mid) => {
+    try { await api.del(`/api/assignments/${a.id}/helpers/${mid}`); onRefresh() } catch (e) { alert(e.message) }
+  }
+  const delTask = async () => {
+    if (!confirm('Удалить эту задачу из плана?')) return
+    try { await api.del(`/api/assignments/${a.id}`); onRefresh() } catch (e) { alert(e.message) }
+  }
   const st = a.status
-  return <div className={`row ${st === 'done' ? 'done' : ''}`}>
+  const isMain = iAm?.id === a.member?.id
+  const isHelper = (a.helpers || []).includes(iAm?.id)
+  const helpChoices = (members || []).filter(m => m.id !== a.member?.id && !(a.helpers || []).includes(m.id))
+  return <div className={`row ${st === 'done' ? 'done' : ''}`} style={{ flexWrap: 'wrap' }}>
     <span className="who" style={{ color: a.member?.color }}>{a.member?.name}</span>
-    <span className="task">{a.task_name} {a.task_time_start ? <span className="muted">🕐 {a.task_time_start}–{a.task_time_end}</span> : null} {a.role === 'boss' ? '👑' : a.role === 'verifier' ? '🔍' : ''}</span>
+    <span className="task">{a.task_name} {a.task_time_start ? <span className="muted">🕐 {a.task_time_start}–{a.task_time_end}</span> : null} {a.role === 'boss' ? '👑' : a.role === 'verifier' ? '🔍' : ''}
+      {a.manual && <span className="badge" title="Назначено вручную" style={{ marginLeft: 4 }}>ручн.</span>}
+      {a.helpers_info?.length > 0 && <div className="muted" style={{ fontSize: 12, marginTop: 3 }}>🤝 помощь: {a.helpers_info.map(h =>
+        <span key={h.id} style={{ marginRight: 6, color: h.color, fontWeight: 700 }}>{h.name}
+          {st === 'pending' && (isMain || isHelper) && <button className="btn small ghost" style={{ padding: '0 4px', fontSize: 10 }} title="Убрать из помощников" onClick={() => dropHelper(h.id)}>✕</button>}
+        </span>)}</div>}
+    </span>
     <span className="badge pts">{a.base_points} б.</span>
     {st === 'done' && <>
       <span className="badge ok">✓ {a.points != null ? `+${a.points} б.` : ''}{a.rating ? ` · оценка ${a.rating}` : ''}</span>
@@ -67,12 +86,60 @@ function AssignmentRow({ a, iAm, canRate, onRefresh, photoBase }) {
         <button className="btn small green" onClick={doRate}>Оценить</button>
       </span>}
     </>}
-    {st === 'pending' && iAm?.id === a.member?.id && <>
-      <label className="btn small" style={{ cursor: 'pointer' }}>{busy ? 'Загрузка…' : '📷 Сделано + фото'}
-        <input type="file" accept="image/*" capture="environment" hidden onChange={e => doComplete(e.target.files[0])} /></label>
+    {st === 'pending' && (isMain || isHelper) && <>
+      {isMain && <label className="btn small" style={{ cursor: 'pointer' }}>{busy ? 'Загрузка…' : '📷 Сделано + фото'}
+        <input type="file" accept="image/*" capture="environment" hidden onChange={e => doComplete(e.target.files[0])} /></label>}
+      <button className="btn small ghost" onClick={() => setPickOpen(o => !o)}>🙋 Позвать: выбрать</button>
+      <button className="btn small green" title="Система сама выберет свободного человека с минимальной нагрузкой" onClick={() => askHelp('auto')}>⚖️ Помощь: справедливо</button>
+      {isMain && a.manual && <button className="btn small ghost" title="Удалить ручную задачу" onClick={delTask}>✕</button>}
     </>}
-    {st === 'pending' && iAm?.id !== a.member?.id && <span className="muted">в процессе</span>}
+    {pickOpen && st === 'pending' && <div style={{ width: '100%', display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', background: '#faf8f2', padding: 6, borderRadius: 8 }}>
+      <span className="muted" style={{ fontSize: 12 }}>Кого позвать:</span>
+      {helpChoices.length ? helpChoices.map(m => <button key={m.id} className="btn small ghost" style={{ borderLeft: `4px solid ${m.color}` }} onClick={() => askHelp('choose', m.id)}>{m.name}</button>) : <span className="muted">некого звать</span>}
+      <button className="btn small ghost" onClick={() => setPickOpen(false)}>отмена</button>
+    </div>}
+    {st === 'pending' && !isMain && !isHelper && <span className="muted">в процессе</span>}
     {st === 'missed' && <span className="badge bad">✗ пропущено</span>}
+  </div>
+}
+
+function ManualAssign({ iAm, members, onCreated }) {
+  const tasks = useAsync(() => api.get('/api/tasks').catch(() => []), [])
+  const [mode, setMode] = useState('onlyme') // onlyme | choose
+  const [selTask, setSelTask] = useState('')
+  const [customName, setCustomName] = useState(''); const [pts, setPts] = useState(3)
+  const [picked, setPicked] = useState(() => [iAm.id])
+  const [date, setDate] = useState(todayStr())
+  const toggle = (id) => setPicked(p => p.includes(id) ? p.filter(x => x !== id) : [...p, id])
+  const submit = async () => {
+    const taskId = selTask === 'custom' ? null : (selTask || (tasks.data || []).find(t => t.active)?.id)
+    const body = { task_type_id: taskId || null, name: taskId ? undefined : customName.trim(), base_points: taskId ? undefined : +pts, member_ids: mode === 'onlyme' ? [iAm.id] : picked, date, requested_by: iAm.id }
+    if (!body.task_type_id && !body.name) return alert('Напиши название задачи или выбери из списка')
+    if (!body.member_ids.length) return alert('Выбери хотя бы одного исполнителя')
+    try { await api.post('/api/assignments', body); setCustomName(''); onCreated() } catch (e) { alert(e.message) }
+  }
+  return <div className="card">
+    <h2>✋ Назначить задачу вручную</h2>
+    <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginBottom: 8 }}>
+      <select value={selTask} onChange={e => setSelTask(e.target.value)}>
+        {(tasks.data || []).filter(t => t.active !== false).map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
+        <option value="custom">✏️ Своя задача…</option>
+      </select>
+      {selTask === 'custom' && <>
+        <input placeholder="Название задачи" value={customName} onChange={e => setCustomName(e.target.value)} style={{ flex: 1, minWidth: 160 }} />
+        <label className="muted">баллы <input type="number" min="1" value={pts} onChange={e => setPts(e.target.value)} style={{ width: 56 }} /></label>
+      </>}
+      <input type="date" value={date} onChange={e => setDate(e.target.value)} />
+    </div>
+    <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', alignItems: 'center' }}>
+      <label className="muted" style={{ cursor: 'pointer' }}><input type="radio" name="massign" checked={mode === 'onlyme'} onChange={() => setMode('onlyme')} /> чисто себя, одного ({iAm?.name})</label>
+      <label className="muted" style={{ cursor: 'pointer' }}><input type="radio" name="massign" checked={mode === 'choose'} onChange={() => setMode('choose')} /> выбрать исполнителей:</label>
+      {mode === 'choose' && members.map(m => <label key={m.id} style={{ cursor: 'pointer', fontSize: 14 }}>
+        <input type="checkbox" checked={picked.includes(m.id)} onChange={() => toggle(m.id)} /> <span style={{ color: m.color, fontWeight: 700 }}>{m.name}</span>
+      </label>)}
+      <button className="btn" onClick={submit}>Назначить</button>
+    </div>
+    {mode === 'choose' && <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>Первым в списке идёт тот, кого отметишь раньше — он основной исполнитель (с фото), остальные записываются помощниками. Баллы получат все: основной 100%, помощники 60% — и это снизит их будущие назначения.</div>}
   </div>
 }
 
@@ -138,13 +205,14 @@ function Today({ iAm, members }) {
     <div className="card hero">
       <h2>Сегодня</h2>
       <div className="notice">Своя комната — ответственность каждого самого, в систему не входит. Проверяющий сегодня: <b>{verifier?.member?.name || '—'}</b>. Задача закрывается только с фото; без фото к вечеру она станет «пропущенной».</div>
-      {data.assignments?.filter(a => a.role !== 'verifier').map(a => <AssignmentRow key={a.id} a={a} iAm={iAm} canRate={canRate} onRefresh={refresh} />)}
+      {data.assignments?.filter(a => a.role !== 'verifier').map(a => <AssignmentRow key={a.id} a={a} iAm={iAm} members={members} canRate={canRate} onRefresh={refresh} />)}
       {verifier && <div className="row" style={{ borderStyle: 'dashed' }}>
         <span className="who" style={{ color: verifier.member?.color }}>🔍 {verifier.member?.name}</span>
         <span className="task">проверяющий — оценивает выполненное сегодня</span>
         {verifier.member?.id === iAm.id && pendingCount > 0 && <span className="badge">ждёт закрытия: {pendingCount}</span>}
       </div>}
     </div>
+    <ManualAssign iAm={iAm} members={members} onCreated={refresh} />
     <WeatherCard />
     <ConditionalBlock list={cond.data || []} iAm={iAm} members={members} onRefresh={() => { refresh(); cond.refresh() }} />
   </>
