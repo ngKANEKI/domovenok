@@ -217,7 +217,7 @@ route('GET', '/api/plan', async (req) => {
 
 // --- assignments ---
 route('POST', '/api/assignments', async (_req, body) => {
-  const created = createManualAssignment({
+  const created = await createManualAssignment({
     taskTypeId: num(body.task_type_id, null) || null,
     customName: str(body.name),
     memberIds: Array.isArray(body.member_ids) ? body.member_ids : (num(body.member_id, null) ? [num(body.member_id, null)] : []),

@@ -225,7 +225,7 @@ export async function rateAssignment(id, rating, ratedBy) {
 }
 
 /* ---------- помощь и ручные назначения ---------- */
-export function createManualAssignment({ taskTypeId, customName, memberIds, date, requestedBy, pointsBase }) {
+export async function createManualAssignment({ taskTypeId, customName, memberIds, date, requestedBy, pointsBase }) {
   const mIds = (memberIds || []).map(Number).filter(Boolean)
   if (!mIds.length) throw httpErr(400, 'Укажите хотя бы одного исполнителя')
   const day = /^\d{4}-\d{2}-\d{2}$/.test(date || '') ? date : todayStr()
@@ -234,7 +234,7 @@ export function createManualAssignment({ taskTypeId, customName, memberIds, date
   if (!name) throw httpErr(400, 'Нужно название задачи')
   const base = Math.max(1, Number(pointsBase) || task?.base_points || 2)
   // Первый в списке — основной исполнитель, остальные сразу идут помощниками (все получают баллы)
-  return store.insert('assignments', {
+  return await store.insert('assignments', {
     date: day,
     task_type_id: task?.id || null,
     custom_name: task ? null : name,
