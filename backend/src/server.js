@@ -8,6 +8,7 @@ import {
   todayStr, addDays, pointsByMember, generatePlan, markMissed,
   completeAssignment, rateAssignment, joinAssignment, joinConditional, httpErr,
   createManualAssignment, addHelper, removeHelper,
+  takeAssignment, setTaskDays, refreshFuturePlans,
 } from './planner.js'
 import { extname } from 'node:path'
 
@@ -52,6 +53,19 @@ function parsePhotoMultipart(buf, contentType) {
   if (data.endsWith('\r\n')) data = data.slice(0, -2)
   const nameM = /filename="([^"]*)"/.exec(text.slice(i, headersEnd))
   return { buf: Buffer.from(data, 'binary'), filename: nameM ? nameM[1] : 'photo.jpg' }
+}
+
+function extractTextField(buf, contentType, fieldName) {
+  const m = /boundary=([^;]+)/.exec(contentType || '')
+  if (!m) return null
+  const text = buf.toString('utf8')
+  const i = text.indexOf('name="' + fieldName + '"\r\n')
+  if (i < 0) return null
+  const hs = text.indexOf('\r\n\r\n', i)
+  if (hs < 0) return null
+  const be = text.indexOf('\r\n--' + m[1].trim(), hs)
+  if (be < 0) return null
+  return text.slice(hs + 4, be)
 }
 
 async function readJson(req) {
@@ -107,6 +121,24 @@ route('PUT', '/api/members/:id/schedule', async (_req, body, p) => {
   const m = store.get('members', p.id)
   if (!m) throw httpErr(404, 'Не найден')
   await store.update('members', p.id, { weekly_schedule: body || {} })
+  await refreshFuturePlans(30)
+  return { ok: true }
+})
+
+// Календарные переопределения занятости по конкретным датам: { 'YYYY-MM-DD': [{start,end}] }
+// Если для даты передан null — удаляем переопределение (возврат к недельному шаблону).
+route('PUT', '/api/members/:id/day-schedule', async (_req, body, p) => {
+  const m = store.get('members', p.id)
+  if (!m) throw httpErr(404, 'Не найден')
+  const ov = { ...(m.overrides || {}) }
+  const dates = body.dates || {}
+  for (const [d, val] of Object.entries(dates)) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) continue
+    if (val === null) delete ov[d]
+    else if (Array.isArray(val)) ov[d] = val.map(iv => ({ start: str(iv.start) || '00:00', end: str(iv.end) || '23:59' }))
+  }
+  await store.update('members', p.id, { overrides: ov })
+  await refreshFuturePlans(30)
   return { ok: true }
 })
 
@@ -119,17 +151,20 @@ route('DELETE', '/api/members/:id', async (_req, _b, p) => {
 route('POST', '/api/members/:id/events', async (_req, body, p) => {
   if (!store.get('members', p.id)) throw httpErr(404, 'Не найден')
   if (!body.date || !body.label) throw httpErr(400, 'Нужны date и label')
-  return store.insert('member_events', {
+  const ev = await store.insert('member_events', {
     member_id: Number(p.id),
     date: str(body.date),
     label: str(body.label),
     start: str(body.start) || null,
     end: str(body.end) || null,
   })
+  await refreshFuturePlans(30)
+  return ev
 })
 
 route('DELETE', '/api/members/:id/events/:evId', async (_req, _b, p) => {
   await store.remove('member_events', p.evId)
+  await refreshFuturePlans(30)
   return { ok: true }
 })
 
@@ -139,39 +174,54 @@ route('GET', '/api/tasks', async () => store.all('task_types'))
 route('POST', '/api/tasks', async (_req, body) => {
   const name = (body.name || '').trim()
   if (!name) throw httpErr(400, 'Название обязательно')
-  return store.insert('task_types', {
+  const t = await store.insert('task_types', {
     name,
     freq_days: Math.max(1, num(body.freq_days, 1)),
     base_points: num(body.base_points, 1),
+    max_minutes: Math.max(5, num(body.max_minutes, 60)),
+    mode: body.mode === 'manual' ? 'manual' : 'auto',
     min_people: Math.max(1, num(body.min_people, 1)),
     males_only: !!body.males_only,
     active: body.active === undefined ? true : !!body.active,
     time_start: str(body.time_start) || null,
     time_end: str(body.time_end) || null,
   })
+  return t
 })
 
-// Изменение настроек задачи меняет, какие задачи должны выпадать в будущие дни.
-// Сбрасываем все ещё не выполненные назначения с сегодняшнего дня —
-// план пересоберётся лениво при следующем запросе.
-async function invalidateFuturePlans() {
+async function invalidateFuturePlans(onlyTaskId = null) {
   const t = todayStr()
   for (const a of store.find('assignments', x => x.date >= t && x.status === 'pending' && !x.manual)) {
+    if (onlyTaskId && a.task_type_id !== Number(onlyTaskId)) continue
     await store.remove('assignments', a.id)
   }
+  await refreshFuturePlans(30)
 }
 
 route('PUT', '/api/tasks/:id', async (_req, body, p) => {
   const t = store.get('task_types', p.id)
   if (!t) throw httpErr(404, 'Не найдена')
   const patch = {}
-  for (const k of ['name', 'time_start', 'time_end']) if (body[k] !== undefined) patch[k] = str(body[k])
-  for (const k of ['freq_days', 'base_points', 'min_people']) if (body[k] !== undefined) patch[k] = num(body[k], t[k])
+  for (const k of ['name', 'time_start', 'time_end']) if (body[k] !== undefined) patch[k] = str(body[k]) || null
+  if (body.freq_days !== undefined) patch.freq_days = Math.max(1, num(body.freq_days, t.freq_days))
+  for (const k of ['base_points', 'min_people']) if (body[k] !== undefined) patch[k] = num(body[k], t[k])
+  if (body.max_minutes !== undefined) patch.max_minutes = Math.max(5, num(body.max_minutes, t.max_minutes || 60))
+  if (body.mode !== undefined) patch.mode = body.mode === 'manual' ? 'manual' : 'auto'
   for (const k of ['males_only', 'active']) if (body[k] !== undefined) patch[k] = !!body[k]
+  const modeChanged = patch.mode && patch.mode !== (t.mode || 'auto')
   const updated = await store.update('task_types', p.id, patch)
-  await invalidateFuturePlans()
+  // Полная сброска будущих авто-назначений, чтобы сетка перестроилась под новую частоту/режим
+  if (modeChanged || patch.freq_days !== undefined || patch.active !== undefined || patch.time_start !== undefined || patch.time_end !== undefined) {
+    await invalidateFuturePlans()
+  } else {
+    // Для правки названия/баллов пересчитываем завтрашние дни без сноса сегодняшних
+    await refreshFuturePlans(30)
+  }
   return updated
 })
+
+// Ручное распределение задачи на конкретные дни: { days: { 'YYYY-MM-DD': [memberIds] } }
+route('POST', '/api/tasks/:id/assign-days', async (_req, body, p) => setTaskDays(p.id, body.days || {}))
 
 route('DELETE', '/api/tasks/:id', async (_req, _b, p) => {
   await store.remove('task_types', p.id)
@@ -231,6 +281,9 @@ route('POST', '/api/assignments', async (_req, body) => {
 route('POST', '/api/assignments/:id/help', async (_req, body, p) =>
   joinAssignment(await addHelper(p.id, { mode: body.mode === 'auto' ? 'auto' : 'choose', memberId: num(body.member_id, null) })))
 
+route('POST', '/api/assignments/:id/take', async (_req, body, p) =>
+  joinAssignment(await takeAssignment(p.id, num(body.member_id, null))))
+
 route('DELETE', '/api/assignments/:id/helpers/:memberId', async (_req, _b, p) =>
   joinAssignment(await removeHelper(p.id, p.memberId)))
 
@@ -251,14 +304,31 @@ route('POST', '/api/history/clear', async (_req, body) => {
 })
 
 route('POST', '/api/assignments/:id/complete', async (req, _b, p) => {
-  const { buf, filename } = parsePhotoMultipart(await readBody(req), req.headers['content-type'])
+  const raw = await readBody(req)
+  const { buf, filename } = parsePhotoMultipart(raw, req.headers['content-type'])
   if (!buf.length) throw httpErr(400, 'Фото обязательно')
   const photoUrl = await savePhoto(buf, filename)
-  try { return await completeAssignment(p.id, photoUrl) } catch (e) { throw e }
+  const eff = extractTextField(raw, req.headers['content-type'], 'effort_percent')
+  return joinAssignment(await completeAssignment(p.id, photoUrl, eff ? Number(eff) : undefined))
 })
 
 route('POST', '/api/assignments/:id/rate', async (_req, body, p) =>
-  rateAssignment(p.id, num(body.rating, 5), num(body.rated_by, null)))
+  joinAssignment(await rateAssignment(p.id, num(body.rating, 5), num(body.rated_by, null), body.effort_percent !== undefined ? Number(body.effort_percent) : undefined)))
+
+// --- calendar (календарный формат расписания задач) ---
+route('GET', '/api/calendar', async (req) => {
+  const u = new URL(req.url, 'http://x')
+  let from = u.searchParams.get('from'), to = u.searchParams.get('to')
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(from || '')) from = todayStr()
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(to || '')) to = addDays(from, 30)
+  // максимум 93 дня за один запрос
+  let cur = from; const out = []
+  for (let i = 0; i < 93 && cur <= to; i++, cur = addDays(cur, 1)) {
+    if (cur >= todayStr()) await generatePlan(cur)
+    out.push({ date: cur, assignments: store.find('assignments', a => a.date === cur).map(joinAssignment) })
+  }
+  return out
+})
 
 // --- conditional tasks ---
 route('GET', '/api/conditional', async () =>
@@ -268,18 +338,39 @@ route('POST', '/api/conditional', async (_req, body) => {
   const name = (body.name || '').trim()
   if (!name) throw httpErr(400, 'Название обязательно')
   if (!/^\d{4}-\d{2}-\d{2}$/.test(body.date || '')) throw httpErr(400, 'Нужна дата')
-  return store.insert('conditional_tasks', {
+  const memberIds = Array.isArray(body.member_ids) ? body.member_ids.map(Number).filter(Boolean) : []
+  const c = await store.insert('conditional_tasks', {
     name,
-    base_points: Math.max(1, num(body.base_points, 1)),
+    base_points: Math.max(1, num(body.base_points, 4)),
+    max_minutes: Math.max(5, num(body.max_minutes, 60)),
     date: body.date,
     boss_id: num(body.boss_id, null),
-    helpers_needed: Math.max(1, num(body.helpers_needed, 1)),
+    helpers_needed: Math.max(1, num(body.helpers_needed, memberIds.length || 1)),
     status: 'open',
     created_by: num(body.created_by, null),
     source: str(body.source) || null,
     false_alarm: false, false_alarm_by: null, false_alarm_at: null,
     created_at: new Date().toISOString(),
   })
+  // Помощники записываются ТОЛЬКО явно переданными — никто не добавляется автоматически
+  for (const mid of memberIds) {
+    if (mid !== Number(c.boss_id)) await store.insert('conditional_helpers', { task_id: c.id, member_id: mid })
+  }
+  return joinConditional(store.get('conditional_tasks', c.id))
+})
+
+// Явное управление участниками: { member_ids: [...], boss_id: id|null }
+route('POST', '/api/conditional/:id/participants', async (_req, body, p) => {
+  const c = store.get('conditional_tasks', p.id)
+  if (!c) throw httpErr(404, 'Не найдена')
+  const bossId = body.boss_id !== undefined ? num(body.boss_id, null) : c.boss_id
+  for (const h of store.find('conditional_helpers', h => h.task_id === Number(p.id))) await store.remove('conditional_helpers', h.id)
+  for (const mid of (Array.isArray(body.member_ids) ? body.member_ids : [])) {
+    const m = Number(mid)
+    if (m && m !== Number(bossId) && store.get('members', m)) await store.insert('conditional_helpers', { task_id: Number(p.id), member_id: m })
+  }
+  await store.update('conditional_tasks', Number(p.id), { boss_id: bossId || null })
+  return joinConditional(store.get('conditional_tasks', p.id))
 })
 
 route('POST', '/api/conditional/:id/join', async (_req, body, p) => {
@@ -291,19 +382,29 @@ route('POST', '/api/conditional/:id/join', async (_req, body, p) => {
   const already = store.find('conditional_helpers', h => h.task_id === c.id && h.member_id === mid)
   if (already.length) return joinConditional(c)
   const count = store.find('conditional_helpers', h => h.task_id === c.id).length
-  if (count >= c.helpers_needed) throw httpErr(400, 'Набор закрыт')
+  if (count >= c.helpers_needed) throw httpErr(400, 'Набор закрыт — добавить человека может владелец заявки в списке участников')
   await store.insert('conditional_helpers', { task_id: c.id, member_id: mid })
   return joinConditional(store.get('conditional_tasks', p.id))
 })
 
 route('POST', '/api/conditional/:id/close', async (_req, body, p) => {
-  const c = store.get('conditional_tasks', p.id)
+  let c = store.get('conditional_tasks', p.id)
   if (!c) throw httpErr(404, 'Не найдена')
   if (c.status === 'done') return joinConditional(c)
+  // Если при закрытии передали фактических участников — фиксируем их (исправление «чистил Папа, а записан я»)
+  if (Array.isArray(body.member_ids)) {
+    for (const h of store.find('conditional_helpers', h => h.task_id === Number(p.id))) await store.remove('conditional_helpers', h.id)
+    for (const mid of body.member_ids) {
+      const m = Number(mid)
+      if (m && m !== Number(c.boss_id) && store.get('members', m)) await store.insert('conditional_helpers', { task_id: Number(p.id), member_id: m })
+    }
+  }
+  if (body.boss_id !== undefined) await store.update('conditional_tasks', Number(p.id), { boss_id: num(body.boss_id, null) || null })
+  c = store.get('conditional_tasks', p.id)
   const helpers = store.find('conditional_helpers', h => h.task_id === c.id)
+  if (!c.boss_id && !helpers.length) throw httpErr(400, 'Отметьте, кто реально выполнял задачу — иначе баллы некому начислить')
   const r = Math.max(1, Math.min(5, num(body.rating, 5)))
   const total = Math.round((c.base_points || 1) * r / 5)
-  // начальник 50% (округлённо), остаток делят помощники; без помощников всё начальнику
   const split = {}
   if (c.boss_id) split[c.boss_id] = Math.round(total * 0.5)
   const rest = total - (split[c.boss_id] || 0)
@@ -312,7 +413,8 @@ route('POST', '/api/conditional/:id/close', async (_req, body, p) => {
     let left = rest - per * helpers.length
     for (const h of helpers) split[h.member_id] = (split[h.member_id] || 0) + per + (left-- > 0 ? 1 : 0)
   } else if (c.boss_id) split[c.boss_id] = total
-  const upd = await store.update('conditional_tasks', p.id, { status: 'done', rating: r, rated_by: num(body.rated_by, null), points_split: split })
+  const upd = await store.update('conditional_tasks', Number(p.id), { status: 'done', rating: r, rated_by: num(body.rated_by, null), points_split: split })
+  await refreshFuturePlans(30) // баллы учитываются в будущих днях сразу
   return joinConditional(upd)
 })
 
