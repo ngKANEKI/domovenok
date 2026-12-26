@@ -241,27 +241,77 @@ export function taskOf(a) {
   return a.task_type_id ? store.get('task_types', a.task_type_id) : null
 }
 
-export async function completeAssignment(id, photoUrl, effortPercent) {
+// Режим баллов задачи: 'fixed' (типичная — ровно одно число баллов) или 'time' (по введённым минутам)
+export function pointsModeOf(a) {
+  if (a.points_mode) return a.points_mode
+  const t = taskOf(a)
+  if (t?.points_mode) return t.points_mode
+  // старые задачи без max_minutes — типичные (сохраняют фиксированные баллы)
+  return (t && t.max_minutes) ? 'time' : 'fixed'
+}
+
+export function maxMinutesOf(a) {
+  return Number(a.max_minutes) || Number(taskOf(a)?.max_minutes) || Number(a.points_base) || 60
+}
+
+// Процент времени от максимума и итоговые баллы с математическим округлением
+export function calcPoints(a, minutes, rating) {
+  const base = basePointsOf(a)
+  if (pointsModeOf(a) === 'fixed') return { points: base, percent: 100 }
+  const maxMin = Math.max(1, maxMinutesOf(a))
+  const mins = Math.max(1, Number(minutes) || maxMin)
+  const ratio = Math.min(1, mins / maxMin)
+  const percent = Math.round(ratio * 100)
+  const r = rating ? Math.max(1, Math.min(5, Number(rating))) : 5
+  const pts = Math.round(base * ratio * (r / 5))
+  return { points: pts, percent }
+}
+
+export async function completeAssignment(id, photoUrl, minutes) {
   const a = store.get('assignments', id)
   if (!a) throw httpErr(404, 'Назначение не найдено')
   if (a.role === 'verifier') throw httpErr(400, 'Проверяющий задачу не выполняет')
-  const eff = Math.max(10, Math.min(100, Number(effortPercent) || Number(a.effort_percent) || 100))
-  const base = basePointsOf(a)
-  const pts = a.rating ? Math.round(base * eff / 100 * a.rating / 5) : Math.round(base * eff / 100)
-  return store.update('assignments', id, { status: 'done', photo_url: photoUrl, effort_percent: eff, points: pts })
+  if (a.status === 'done') return a
+  const mins = minutes && Number(minutes) > 0 ? Number(minutes) : maxMinutesOf(a)
+  const { points, percent } = calcPoints(a, mins, a.rating)
+  const patch = { status: 'done', photo_url: photoUrl, minutes: mins, time_percent: percent, points }
+  if (pointsModeOf(a) === 'fixed') patch.points = basePointsOf(a)
+  return store.update('assignments', id, patch)
 }
 
-export async function rateAssignment(id, rating, ratedBy, effortPercent) {
+export async function rateAssignment(id, rating, ratedBy, minutes) {
   const a = store.get('assignments', id)
   if (!a) throw httpErr(404, 'Назначение не найдено')
   if (a.status !== 'done') throw httpErr(400, 'Оценивать можно только выполненное')
   const r = Math.max(1, Math.min(5, Number(rating) || 5))
-  const eff = Math.max(10, Math.min(100, Number(effortPercent) || Number(a.effort_percent) || 100))
-  const base = basePointsOf(a)
-  const pts = Math.round(base * eff / 100 * r / 5)
+  const mins = minutes && Number(minutes) > 0 ? Number(minutes) : (a.minutes || maxMinutesOf(a))
+  const { points, percent } = calcPoints(a, mins, r)
+  const pts = pointsModeOf(a) === 'fixed' ? basePointsOf(a) : points
   const helperPoints = {}
-  for (const h of a.helpers || []) helperPoints[h] = Math.round(base * eff / 100 * HELPER_SHARE * r / 5)
-  const updated = await store.update('assignments', id, { rating: r, rated_by: ratedBy, effort_percent: eff, points: pts, helper_points: helperPoints })
+  for (const h of a.helpers || []) helperPoints[h] = Math.round(pts * HELPER_SHARE)
+  const updated = await store.update('assignments', id, { rating: r, rated_by: ratedBy, minutes: mins, time_percent: percent, points: pts, helper_points: helperPoints })
+  const verifier = store.find('assignments', x => x.date === a.date && x.role === 'verifier')[0]
+  if (verifier && !verifier.points) await store.update('assignments', verifier.id, { points: 1 })
+  await refreshFuturePlans(30)
+  return updated
+}
+
+// Отметить задачу выполненной задним числом (или по ошибочно ушедшей в «пропущено») без обязательного фото
+export async function markDoneRetro(id, { minutes, rating = 5, ratedBy = null }) {
+  const a = store.get('assignments', id)
+  if (!a) throw httpErr(404, 'Назначение не найдено')
+  if (a.role === 'verifier') throw httpErr(400, 'Проверяющий не закрывает задачи')
+  const r = Math.max(1, Math.min(5, Number(rating) || 5))
+  const mins = minutes && Number(minutes) > 0 ? Number(minutes) : maxMinutesOf(a)
+  const { points, percent } = calcPoints(a, mins, r)
+  const pts = pointsModeOf(a) === 'fixed' ? basePointsOf(a) : points
+  const helperPoints = {}
+  for (const h of a.helpers || []) helperPoints[h] = Math.round(pts * HELPER_SHARE)
+  const updated = await store.update('assignments', id, {
+    status: 'done', minutes: mins, time_percent: percent, rating: r, rated_by: ratedBy,
+    points: pts, helper_points: helperPoints, closed_late: true,
+    completed_at: a.date + 'T23:59:00+03:00',
+  })
   const verifier = store.find('assignments', x => x.date === a.date && x.role === 'verifier')[0]
   if (verifier && !verifier.points) await store.update('assignments', verifier.id, { points: 1 })
   await refreshFuturePlans(30)
@@ -282,7 +332,7 @@ export async function takeAssignment(id, memberId) {
 }
 
 /* ---------- ручные назначения и помощь ---------- */
-export async function createManualAssignment({ taskTypeId, customName, memberIds, date, requestedBy, pointsBase }) {
+export async function createManualAssignment({ taskTypeId, customName, memberIds, date, requestedBy, pointsBase, pointsMode, maxMinutes }) {
   const mIds = (memberIds || []).map(Number).filter(Boolean)
   if (!mIds.length) throw httpErr(400, 'Укажите хотя бы одного исполнителя')
   const day = /^\d{4}-\d{2}-\d{2}$/.test(date || '') ? date : todayStr()
@@ -295,6 +345,8 @@ export async function createManualAssignment({ taskTypeId, customName, memberIds
     task_type_id: task?.id || null,
     custom_name: task ? null : name,
     points_base: base,
+    points_mode: pointsMode || task?.points_mode || 'fixed',
+    max_minutes: Math.max(5, Number(maxMinutes) || Number(task?.max_minutes) || 60),
     conditional_task_id: null,
     member_id: Number(mIds[0]),
     helpers: mIds.slice(1),
@@ -394,7 +446,8 @@ export function joinAssignment(a) {
   return {
     ...a,
     base_points: basePointsOf(a),
-    task_max_minutes: t?.max_minutes || a.points_base || null,
+    points_mode: pointsModeOf(a),
+    task_max_minutes: maxMinutesOf(a),
     member: m ? { id: m.id, name: m.name, color: m.color } : null,
     helpers_info: helpers,
     requested_by_name: reqBy?.name || null,

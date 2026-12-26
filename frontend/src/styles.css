@@ -67,3 +67,5 @@ textarea{border:1px solid var(--line);border-radius:10px;padding:8px 12px;font-s
 .mini-sel{background:#e8f0fb;border:2px solid #4b77be;padding:2px 3px}
 .mini-past{opacity:.6}
 .cal-sub{font-size:9px;line-height:1.15;color:var(--ink);margin-top:2px;word-break:break-word}
+.upload-btn{display:inline-flex;align-items:center;position:relative;cursor:pointer;flex-shrink:0;user-select:none}
+.upload-btn input[type=file]{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden;left:0;bottom:0;pointer-events:none}

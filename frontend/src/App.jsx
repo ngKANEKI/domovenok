@@ -61,21 +61,23 @@ function Login({ onOk }) {
 }
 
 /* ---------- TASK ROW ---------- */
-const EFFORTS = [25, 50, 75, 100]
-
 function AssignmentRow({ a, iAm, members, canRate, onRefresh, dateStr }) {
   const [busy, setBusy] = useState(false); const [rating, setRating] = useState(5)
-  const [effort, setEffort] = useState(a.effort_percent || 100)
+  const [mins, setMins] = useState(a.minutes || a.task_max_minutes || 30)
   const [pickOpen, setPickOpen] = useState(false)
-  useEffect(() => { setEffort(a.effort_percent || 100) }, [a.id, a.effort_percent])
+  useEffect(() => { setMins(a.minutes || a.task_max_minutes || 30) }, [a.id, a.minutes, a.task_max_minutes])
 
   const doComplete = async (file) => {
     if (!file) return; setBusy(true)
-    try { const fd = new FormData(); fd.append('effort_percent', String(effort)); fd.append('photo', file); await api.upload(`/api/assignments/${a.id}/complete`, fd); onRefresh() }
-    catch (e) { alert(e.message) } finally { setBusy(false) }
+    try {
+      const fd = new FormData()
+      if (a.points_mode === 'time' && mins) fd.append('minutes', String(mins))
+      fd.append('photo', file)
+      await api.upload(`/api/assignments/${a.id}/complete`, fd); onRefresh()
+    } catch (e) { alert(e.message) } finally { setBusy(false) }
   }
   const doRate = async () => {
-    try { await api.post(`/api/assignments/${a.id}/rate`, { rating: +rating, rated_by: iAm.id, effort_percent: +effort }); onRefresh() } catch (e) { alert(e.message) }
+    try { await api.post(`/api/assignments/${a.id}/rate`, { rating: +rating, rated_by: iAm.id, minutes: a.points_mode === 'time' && mins ? +mins : undefined }); onRefresh() } catch (e) { alert(e.message) }
   }
   const askHelp = async (mode, memberId) => {
     try { await api.post(`/api/assignments/${a.id}/help`, { mode, member_id: memberId }); setPickOpen(false); onRefresh() } catch (e) { alert(e.message) }
@@ -95,8 +97,12 @@ function AssignmentRow({ a, iAm, members, canRate, onRefresh, dateStr }) {
   const isMain = iAm?.id === a.member?.id
   const isHelper = (a.helpers || []).includes(iAm?.id)
   const helpChoices = (members || []).filter(m => m.id !== a.member?.id && !(a.helpers || []).includes(m.id))
-  const shownEffort = st === 'done' ? (a.effort_percent || 100) : effort
-  const estPts = a.base_points ? Math.round(a.base_points * shownEffort / 100) : null
+  const isTime = a.points_mode === 'time'
+  const maxM = a.task_max_minutes || 60
+  const useM = mins && +mins > 0 ? +mins : maxM
+  const ratio = isTime ? Math.min(1, useM / maxM) : 1
+  const pct = Math.round(ratio * 100)
+  const estBeforeRating = Math.round(a.base_points * ratio)
 
   return <div className={`row ${st === 'done' ? 'done' : ''}`}>
     <span className="who" style={{ color: a.member?.color }}>{a.member?.name}</span>
@@ -105,34 +111,36 @@ function AssignmentRow({ a, iAm, members, canRate, onRefresh, dateStr }) {
         {a.taken_from_name && <span className="muted" style={{ fontSize: 11 }}> (забрано у {a.taken_from_name})</span>}
       </div>
       <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
-        {a.task_type_id && a.task_max_minutes ? <span>⏱ макс {a.task_max_minutes} мин · </span> : null}
-        {a.manual && <span>ручн. · </span>}
-        {a.helpers_info?.length > 0 && <span>🤝 {a.helpers_info.map(h =>
+        {isTime
+          ? <span>⏱ до {maxM} мин → баллы по % времени</span>
+          : <span>🏷 типичная · фикс. {a.base_points} б.</span>}
+        {a.manual && <span> · ручн.</span>}
+        {a.helpers_info?.length > 0 && <span> · 🤝 {a.helpers_info.map(h =>
           <span key={h.id} style={{ marginRight: 6, color: h.color, fontWeight: 700 }}>{h.name}
             {st === 'pending' && (isMain || isHelper) && <button className="btn small ghost" style={{ padding: '0 4px', fontSize: 10 }} title="Убрать помощника" onClick={() => dropHelper(h.id)}>✕</button>}
           </span>)}</span>}
       </div>
     </div>
-    <span className="badge pts">макс {a.base_points} б.</span>
+    <span className="badge pts">{isTime ? `макс ${a.base_points} б.` : `${a.base_points} б.`}</span>
     {st === 'done' && <>
-      <span className="badge ok">✓ {a.points != null ? `+${a.points} б.` : ''}{a.rating ? ` · оц. ${a.rating}` : ''}{a.effort_percent && a.effort_percent !== 100 ? ` · объём ${a.effort_percent}%` : ''}</span>
+      <span className="badge ok">✓ {a.points != null ? `+${a.points} б.` : ''}{a.rating ? ` · оц. ${a.rating}` : ''}{isTime && a.minutes ? ` · ${a.minutes} мин (${a.time_percent ?? pct}%)` : ''}{a.closed_late ? ' · поздн.' : ''}</span>
       <Photo url={a.photo_url} />
-      {canRate && a.rating == null && a.role !== 'verifier' && <span style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-        <select value={effort} onChange={e => setEffort(+e.target.value)} title="Объём выполненной работы">
-          {EFFORTS.map(p => <option key={p} value={p}>объём {p}%</option>)}
-        </select>
+      {canRate && a.rating == null && a.role !== 'verifier' && <span style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+        {isTime && <input type="number" min="1" value={mins} onChange={e => setMins(e.target.value)} title="Сколько минут заняла задача" style={{ width: 66 }} />}
         <select value={rating} onChange={e => setRating(+e.target.value)}>{[5, 4, 3, 2, 1].map(r => <option key={r} value={r}>{r} — {['','плохо','так себе','нормально','хорошо','отлично'][r]}</option>)}</select>
         <button className="btn small green" onClick={doRate}>Оценить</button>
       </span>}
     </>}
     {st === 'pending' && (isMain || isHelper) && <>
-      {isMain && <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-        <select value={effort} onChange={e => setEffort(+e.target.value)} title={`Сколько времени/объёма заняло (100% = ${a.base_points} б. до оценки)`}>
-          {EFFORTS.map(p => <option key={p} value={p}>{p}%{a.base_points ? ` (~${Math.round(a.base_points * p / 100)} б.)` : ''}</option>)}
-        </select>
-        <span className="btn small" style={{ cursor: 'pointer' }}>{busy ? 'Загрузка…' : '📷 Сделано + фото'}
-          <input type="file" accept="image/*" capture="environment" hidden onChange={e => doComplete(e.target.files[0])} />
+      {isMain && isTime && <span style={{ display: 'inline-flex', flexDirection: 'column', gap: 1 }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+          <input type="number" min="1" max="600" value={mins} onChange={e => setMins(e.target.value)} title="Введи число минут, за сколько сделал задачу" placeholder="мин" style={{ width: 68 }} />
+          <span className="muted" style={{ fontSize: 11 }}>мин</span>
         </span>
+        <span className="muted" style={{ fontSize: 10.5 }}>это {pct}% → ~{estBeforeRating} б. до оц.</span>
+      </span>}
+      {isMain && <label className="btn small upload-btn">{busy ? 'Загрузка…' : '📷 Сделано + фото'}
+        <input type="file" accept="image/*" capture="environment" onChange={e => doComplete(e.target.files[0])} />
       </label>}
       <button className="btn small ghost" onClick={() => setPickOpen(o => !o)}>🙋 Помощь: выбрать</button>
       <button className="btn small green" title="Система выберет свободного человека с минимальной нагрузкой" onClick={() => askHelp('auto')}>⚖️ Помощь: авто</button>
@@ -318,7 +326,7 @@ function Today({ iAm, members }) {
   return <>
     <div className="card hero">
       <h2>Сегодня — {fmtDM(todayStr())}</h2>
-      <div className="notice">Своя комната — ответственность каждого самого. Баллы: «макс. баллы» задачи за 100% объёма, меньше — при меньшем % объёма и оценке проверяющего. Чужую невыполненную задачу можно <b>🤲 Забрать</b> — будущие дни пересчитаются автоматически.</div>
+      <div className="notice">Своя комната — ответственность каждого самого. Типичная задача даёт фиксированные баллы; задача «по времени» — баллы по минутам, которые ты впишешь. Чужую невыполненную задачу можно <b>🤲 Забрать</b> — будущие дни пересчитаются автоматически.</div>
       <div key={tick}>
         <DayTasksPanel date={todayStr()} iAm={iAm} members={members} onRefresh={refresh} />
       </div>
@@ -785,6 +793,7 @@ const PRESETS = [
 ]
 
 function TaskSettingsRow({ t, updTask, delTask }) {
+  const pMode = t.points_mode === 'time' ? 'time' : 'fixed'
   return <div className="row" style={{ alignItems: 'flex-start' }}>
     <div style={{ flex: 1, minWidth: 260 }}>
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -793,19 +802,29 @@ function TaskSettingsRow({ t, updTask, delTask }) {
           <option value="auto">Авто-распределение</option>
           <option value="manual">Ручной режим</option>
         </select>
+        <select value={pMode} onChange={e => updTask(t, { points_mode: e.target.value, ...(e.target.value === 'time' && !t.max_minutes ? { max_minutes: 60 } : {}) })} title="Метка типичной задачи: ровно одно число баллов">
+          <option value="fixed">🏷 Типичная (фикс. баллы)</option>
+          <option value="time">⏱ По времени (минуты → %)</option>
+        </select>
         <label className="muted"><input type="checkbox" checked={!!t.active} onChange={e => updTask(t, { active: e.target.checked })} /> активна</label>
         <button className="btn small ghost" onClick={delTask}>✕</button>
       </div>
       <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginTop: 6 }}>
-        <label className="muted" title="Максимум минут на задачу">макс. время, мин <input type="number" min="5" defaultValue={t.max_minutes || 60} key={t.id + 'm' + (t.max_minutes || 60)} onBlur={e => { if (+e.target.value !== (t.max_minutes || 60)) updTask(t, { max_minutes: +e.target.value }) }} /></label>
-        <label className="muted" title="Максимум баллов за 100% объёма и оценку 5">макс. баллы <input type="number" min="1" defaultValue={t.base_points} key={t.id + 'p' + t.base_points} onBlur={e => { if (+e.target.value !== t.base_points) updTask(t, { base_points: +e.target.value }) }} /></label>
+        {pMode === 'fixed' ? (
+          <label className="muted" title="За типичную задачу всегда начисляется ровно столько баллов">Баллы за задачу (конкретно): <input type="number" min="1" defaultValue={t.base_points} key={t.id + 'p' + t.base_points} onBlur={e => { if (+e.target.value !== t.base_points) updTask(t, { base_points: +e.target.value }) }} /></label>
+        ) : (
+          <>
+            <label className="muted" title="Сколько минут считается максимумом времени на задачу">макс. время, мин <input type="number" min="5" defaultValue={t.max_minutes || 60} key={t.id + 'm' + (t.max_minutes || 60)} onBlur={e => { if (+e.target.value !== (t.max_minutes || 60)) updTask(t, { max_minutes: +e.target.value }) }} /></label>
+            <label className="muted" title="Максимум баллов за полное время и оценку 5">макс. баллы <input type="number" min="1" defaultValue={t.base_points} key={t.id + 'p' + t.base_points} onBlur={e => { if (+e.target.value !== t.base_points) updTask(t, { base_points: +e.target.value }) }} /></label>
+          </>
+        )}
         {t.mode !== 'manual' && <label className="muted">раз в <input type="number" min="1" max="30" defaultValue={t.freq_days} key={t.id + 'f' + t.freq_days} onBlur={e => { if (+e.target.value !== t.freq_days) updTask(t, { freq_days: +e.target.value }) }} /> дн.</label>}
         <label className="muted">людей <input type="number" min="1" max="4" defaultValue={t.min_people} key={t.id + 'ppl' + t.min_people} onBlur={e => { if (+e.target.value !== t.min_people) updTask(t, { min_people: +e.target.value }) }} /></label>
       </div>
-      <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center', marginTop: 6 }}>
-        <span className="muted" style={{ fontSize: 12 }}>Сложность-пресеты:</span>
+      {pMode === 'time' && <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center', marginTop: 6 }}>
+        <span className="muted" style={{ fontSize: 12 }}>Пресеты времени и макс. баллов:</span>
         {PRESETS.map(pr => <button key={pr.label} className={`chip ${(t.max_minutes || 60) === pr.m && t.base_points === pr.p ? 'on' : ''}`} onClick={() => updTask(t, { max_minutes: pr.m, base_points: pr.p })}>{pr.label}</button>)}
-      </div>
+      </div>}
       <div className="muted" style={{ marginTop: 5, fontSize: 12 }}>
         Окно времени: <input type="time" defaultValue={t.time_start || ''} key={t.id + 'ts' + (t.time_start || '')} onBlur={e => updTask(t, { time_start: e.target.value || null })} style={{ padding: '3px 6px' }} /> –
         <input type="time" defaultValue={t.time_end || ''} key={t.id + 'te' + (t.time_end || '')} onBlur={e => updTask(t, { time_end: e.target.value || null })} style={{ padding: '3px 6px' }} />
@@ -822,11 +841,11 @@ function Settings({ members, onChanged }) {
   const addMember = async () => { if (!newName.trim()) return; await api.post('/api/members', { name: newName.trim(), color: '#' + Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, '0'), weekly_schedule: {} }); setNewName(''); onChanged() }
   const updMember = async (m, patch) => { await api.put(`/api/members/${m.id}`, patch); onChanged() }
   const updTask = async (t, patch) => { await api.put(`/api/tasks/${t.id}`, patch); tasks.refresh() }
-  const [tn, setTn] = useState(''); const [tMode, setTMode] = useState('auto'); const [tPreset, setTPreset] = useState(1)
+  const [tn, setTn] = useState(''); const [tMode, setTMode] = useState('auto'); const [tPreset, setTPreset] = useState(1); const [tPMode, setTPMode] = useState('fixed')
   const addTask = async () => {
     if (!tn.trim()) return
     const pr = PRESETS[tPreset]
-    await api.post('/api/tasks', { name: tn.trim(), freq_days: 1, base_points: pr.p, max_minutes: pr.m, mode: tMode, min_people: 1, males_only: false, active: true })
+    await api.post('/api/tasks', { name: tn.trim(), freq_days: 1, base_points: pr.p, max_minutes: pr.m, mode: tMode, points_mode: tPMode, min_people: 1, males_only: false, active: true })
     setTn(''); tasks.refresh()
   }
   return <>
@@ -839,11 +858,12 @@ function Settings({ members, onChanged }) {
       <div className="row" style={{ background: '#faf8f2' }}><input placeholder="Имя" value={newName} onChange={e => setNewName(e.target.value)} /><button className="btn" onClick={addMember}>+ Добавить</button></div>
     </div>
     <div className="card"><h2>Регулярные и ручные задачи</h2>
-      <div className="notice">Макс. время — сколько максимум потратить на задачу (проверяется свободное время человека и служит ориентиром объёма). Макс. баллы — за 100% объёма и оценку «отлично». При сдаче указывается % объёма. Частоты по датам МСК: 1 — каждый день, 2 — через день. Изменения частоты и режима сразу пересобирают будущие дни.</div>
+      <div className="notice"><b>Типичная задача</b> — всегда даёт ровно заданное число баллов. <b>По времени</b> — ты задаёшь макс. время (мин) и макс. баллы, а при сдаче вручную пишешь, сколько минут заняло; программа сама считает процент от макс. времени и округляет баллы по математике (вместе с оценкой). Частоты по датам МСК: 1 — каждый день, 2 — через день. Изменения частоты и режима сразу пересобирают будущие дни.</div>
       {(tasks.data || []).map(t => <TaskSettingsRow key={t.id} t={t} updTask={updTask} delTask={async () => { if (confirm(`Удалить задачу «${t.name}»?`)) { await api.del(`/api/tasks/${t.id}`); tasks.refresh() } }} />)}
       <div className="row" style={{ background: '#faf8f2' }}>
         <input placeholder="Новая задача (напр. Прогулка с собакой)" value={tn} onChange={e => setTn(e.target.value)} />
         <select value={tMode} onChange={e => setTMode(e.target.value)}><option value="auto">Авто</option><option value="manual">Ручной</option></select>
+        <select value={tPMode} onChange={e => setTPMode(e.target.value)}><option value="fixed">Типичная</option><option value="time">По времени</option></select>
         <select value={tPreset} onChange={e => setTPreset(+e.target.value)}>{PRESETS.map((p, i) => <option key={i} value={i}>{p.label}</option>)}</select>
         <button className="btn" onClick={addTask}>+ Добавить</button>
       </div>

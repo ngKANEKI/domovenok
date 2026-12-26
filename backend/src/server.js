@@ -8,7 +8,7 @@ import {
   todayStr, addDays, pointsByMember, generatePlan, markMissed,
   completeAssignment, rateAssignment, joinAssignment, joinConditional, httpErr,
   createManualAssignment, addHelper, removeHelper,
-  takeAssignment, setTaskDays, refreshFuturePlans,
+  takeAssignment, setTaskDays, refreshFuturePlans, markDoneRetro,
 } from './planner.js'
 import { extname } from 'node:path'
 
@@ -179,6 +179,7 @@ route('POST', '/api/tasks', async (_req, body) => {
     freq_days: Math.max(1, num(body.freq_days, 1)),
     base_points: num(body.base_points, 1),
     max_minutes: Math.max(5, num(body.max_minutes, 60)),
+    points_mode: body.points_mode === 'time' ? 'time' : 'fixed',
     mode: body.mode === 'manual' ? 'manual' : 'auto',
     min_people: Math.max(1, num(body.min_people, 1)),
     males_only: !!body.males_only,
@@ -206,6 +207,7 @@ route('PUT', '/api/tasks/:id', async (_req, body, p) => {
   if (body.freq_days !== undefined) patch.freq_days = Math.max(1, num(body.freq_days, t.freq_days))
   for (const k of ['base_points', 'min_people']) if (body[k] !== undefined) patch[k] = num(body[k], t[k])
   if (body.max_minutes !== undefined) patch.max_minutes = Math.max(5, num(body.max_minutes, t.max_minutes || 60))
+  if (body.points_mode !== undefined) patch.points_mode = body.points_mode === 'time' ? 'time' : 'fixed' 
   if (body.mode !== undefined) patch.mode = body.mode === 'manual' ? 'manual' : 'auto'
   for (const k of ['males_only', 'active']) if (body[k] !== undefined) patch[k] = !!body[k]
   const modeChanged = patch.mode && patch.mode !== (t.mode || 'auto')
@@ -274,6 +276,8 @@ route('POST', '/api/assignments', async (_req, body) => {
     date: str(body.date),
     requestedBy: num(body.requested_by, null),
     pointsBase: body.base_points !== undefined ? num(body.base_points, 2) : undefined,
+    pointsMode: body.points_mode === 'time' ? 'time' : undefined,
+    maxMinutes: body.max_minutes !== undefined ? num(body.max_minutes, 60) : undefined,
   })
   return joinAssignment(created)
 })
@@ -308,12 +312,15 @@ route('POST', '/api/assignments/:id/complete', async (req, _b, p) => {
   const { buf, filename } = parsePhotoMultipart(raw, req.headers['content-type'])
   if (!buf.length) throw httpErr(400, 'Фото обязательно')
   const photoUrl = await savePhoto(buf, filename)
-  const eff = extractTextField(raw, req.headers['content-type'], 'effort_percent')
-  return joinAssignment(await completeAssignment(p.id, photoUrl, eff ? Number(eff) : undefined))
+  const mins = extractTextField(raw, req.headers['content-type'], 'minutes')
+  return joinAssignment(await completeAssignment(p.id, photoUrl, mins ? Number(mins) : undefined))
 })
 
 route('POST', '/api/assignments/:id/rate', async (_req, body, p) =>
-  joinAssignment(await rateAssignment(p.id, num(body.rating, 5), num(body.rated_by, null), body.effort_percent !== undefined ? Number(body.effort_percent) : undefined)))
+  joinAssignment(await rateAssignment(p.id, num(body.rating, 5), num(body.rated_by, null), body.minutes !== undefined ? Number(body.minutes) : undefined)))
+
+route('POST', '/api/assignments/:id/mark-done', async (_req, body, p) =>
+  joinAssignment(await markDoneRetro(p.id, { minutes: body.minutes !== undefined ? Number(body.minutes) : undefined, rating: num(body.rating, 5), ratedBy: num(body.rated_by, null) })))
 
 // --- calendar (календарный формат расписания задач) ---
 route('GET', '/api/calendar', async (req) => {
